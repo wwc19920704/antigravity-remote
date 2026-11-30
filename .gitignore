@@ -1,0 +1,5 @@
+bridge/.bridge-token
+ios/build/
+ios/Payload/
+ios/*.ipa
+.DS_Store
