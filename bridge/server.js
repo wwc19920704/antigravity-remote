@@ -566,7 +566,7 @@ async function readStitchedTranscript(conversationId, limit = 120) {
     }
   }
 
-  const maxItems = Math.max(1, Math.min(Number(limit) || 120, 400));
+  const maxItems = Math.max(1, Math.min(Number(limit) || 300, 1000));
   return {
     messages: combined.slice(-maxItems),
     lastModel: lastRawModel,
@@ -1386,18 +1386,26 @@ const server = http.createServer(async (req, res) => {
           (prevConv.metadata && prevConv.metadata.projectId) ||
           DEFAULT_PROJECT_ID;
 
-        const stitched = await readStitchedTranscript(convId, 20);
-        const recentTurns = stitched.messages.slice(-10);
+        const stitched = await readStitchedTranscript(convId, 600);
+        const allTurns = stitched.messages;
         let fullPrompt = userPrompt;
-        if (recentTurns.length > 0) {
-          const historyLines = recentTurns.map((m) => {
-            const speaker = m.role === 'user' ? 'User' : 'Assistant';
-            const snippet = m.text.length > 1200 ? m.text.slice(0, 1200) + '...' : m.text;
+        if (allTurns.length > 0) {
+          let round = 0;
+          const historyLines = allTurns.map((m) => {
             const imgNote =
-              m.images && m.images.length > 0 ? ` [${m.images.length} image(s) attached]` : '';
-            return `${speaker}: ${snippet}${imgNote}`;
+              m.images && m.images.length > 0 ? ` [附图×${m.images.length}]` : '';
+            if (m.role === 'user') {
+              round += 1;
+              return `🧑 第 ${round} 轮 · 我${imgNote}：\n${m.text}`;
+            }
+            const snippet = m.text.length > 4000 ? m.text.slice(0, 4000) + '\n...(长文截断)' : m.text;
+            return `🤖 Antigravity${imgNote}：\n${snippet}`;
           });
-          fullPrompt = `[Context Chain]\nPrevious turns in this conversation (${convId}):\n${historyLines.join('\n\n')}\n[/Context Chain]\n\n${userPrompt}`;
+          let joinedHistory = historyLines.join('\n\n────────────────────────\n\n');
+          if (joinedHistory.length > 120000) {
+            joinedHistory = '...(超长早期记录已省略)...\n\n' + joinedHistory.slice(-120000);
+          }
+          fullPrompt = `[Context Chain]\n📜 历史对话完整记录（前序窗口 ID: ${convId}）：\n\n${joinedHistory}\n[/Context Chain]\n\n${userPrompt}`;
         }
 
         const resolvedModel = resolveModelIdentifier(
