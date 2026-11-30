@@ -45,7 +45,6 @@ struct ConversationListView: View {
             }
         }
 
-        // Keep projects ordered by most recently updated conversation
         return dict.map { key, convs in
             let sorted = convs.sorted { lhs, rhs in
                 if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
@@ -77,7 +76,6 @@ struct ConversationListView: View {
                     ProgressView("正在同步项目与对话...")
                 } else {
                     List {
-                        // Top New Conversation Button (matching Desktop '+ New Conversation')
                         Section {
                             Button {
                                 presetProjectId = api.projects.first?.id
@@ -210,15 +208,24 @@ struct ConversationListView: View {
             .searchable(text: $searchText, prompt: "搜索项目或对话标题")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Menu {
-                        Toggle("显示已归档对话", isOn: $includeArchived)
-                        Button {
-                            selectedTab = 1
+                    HStack(spacing: 10) {
+                        Menu {
+                            Toggle("显示已归档对话", isOn: $includeArchived)
+                            Button {
+                                selectedTab = 1
+                            } label: {
+                                Label("View Usage (用量统计)", systemImage: "chart.bar.xaxis")
+                            }
                         } label: {
-                            Label("View Usage (用量统计)", systemImage: "chart.bar.xaxis")
+                            Image(systemName: "line.3.horizontal.decrease.circle")
                         }
-                    } label: {
-                        Image(systemName: "line.3.horizontal.decrease.circle")
+
+                        if api.isConfigured {
+                            Circle()
+                                .fill(api.isSSEConnected ? Color.green : Color.orange)
+                                .frame(width: 8, height: 8)
+                                .accessibilityLabel(api.isSSEConnected ? "实时推送已连接" : "实时推送重连中")
+                        }
                     }
                 }
 
@@ -255,8 +262,25 @@ struct ConversationListView: View {
             .task(id: includeArchived) {
                 if api.isConfigured {
                     await api.fetchConversations(includeArchived: includeArchived)
+                    await consumeDeepLinkIfNeeded()
                 }
             }
+            .onChange(of: api.pendingDeepLinkConversationId) {
+                Task { await consumeDeepLinkIfNeeded() }
+            }
+        }
+    }
+
+    private func consumeDeepLinkIfNeeded() async {
+        guard let targetId = api.pendingDeepLinkConversationId, !targetId.isEmpty else { return }
+        api.pendingDeepLinkConversationId = nil
+
+        if let existing = api.conversations.first(where: { $0.id == targetId }) {
+            navigationPath = NavigationPath([existing])
+            return
+        }
+        if let fetched = try? await api.getConversation(id: targetId) {
+            navigationPath = NavigationPath([fetched])
         }
     }
 

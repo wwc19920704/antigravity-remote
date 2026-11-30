@@ -88,6 +88,9 @@ struct ConversationDetailView: View {
                     }
                 }
             }
+            .onChange(of: api.pushSignalCounter) {
+                Task { await refreshAll() }
+            }
         }
         .navigationTitle(conversation.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
@@ -138,6 +141,14 @@ struct ConversationDetailView: View {
         } message: {
             Text(errorMessage ?? "")
         }
+        .onAppear {
+            api.activeViewingConversationId = conversation.id
+        }
+        .onDisappear {
+            if api.activeViewingConversationId == conversation.id {
+                api.activeViewingConversationId = nil
+            }
+        }
         .task {
             if !hasInitializedSelectors {
                 selectedProjectId = conversation.projectId
@@ -181,7 +192,6 @@ struct ConversationDetailView: View {
         defer { isSending = false }
 
         do {
-            // Stays inside the exact same dialog view & updates active conversation ID seamlessly
             let updated = try await api.sendMessageInConversation(
                 conversationId: conversation.id,
                 prompt: prompt,
@@ -191,6 +201,7 @@ struct ConversationDetailView: View {
             )
             inputPrompt = ""
             self.conversation = updated
+            api.activeViewingConversationId = updated.id
             await refreshAll()
         } catch {
             errorMessage = error.localizedDescription
@@ -262,10 +273,8 @@ private struct ConversationComposerBar: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            // Top selector strip: Project + Model + Reasoning Effort
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    // 1. Project Picker
                     if !projects.isEmpty {
                         Menu {
                             ForEach(projects) { proj in
@@ -294,7 +303,6 @@ private struct ConversationComposerBar: View {
                         }
                     }
 
-                    // 2. Model Picker
                     Menu {
                         ForEach(models) { model in
                             Button {
@@ -321,7 +329,6 @@ private struct ConversationComposerBar: View {
                         .background(Color(.tertiarySystemFill), in: Capsule())
                     }
 
-                    // 3. Effort Picker (Low / Medium / High)
                     if currentModel.supportsEffort {
                         Menu {
                             ForEach(ReasoningEffort.allCases) { effort in
@@ -354,7 +361,6 @@ private struct ConversationComposerBar: View {
                 .padding(.horizontal, 12)
             }
 
-            // Input row
             HStack(spacing: 8) {
                 TextField("继续当前对话...", text: $text, axis: .vertical)
                     .lineLimit(1...5)
@@ -384,7 +390,7 @@ private struct TranscriptBubble: View {
     let message: TranscriptMessage
 
     var body: some View {
-        VStack(alignment: message.isUser ? .trailing : .leading, spacing: 5) {
+        VStack(alignment: message.isUser ? .trailing : .leading, spacing: 6) {
             HStack(spacing: 6) {
                 if !message.isUser {
                     Text(message.model ?? "Antigravity")
@@ -404,6 +410,14 @@ private struct TranscriptBubble: View {
                     Text("我")
                         .font(.caption2.bold())
                         .foregroundStyle(.secondary)
+                }
+            }
+
+            if let imgs = message.images, !imgs.isEmpty {
+                VStack(alignment: message.isUser ? .trailing : .leading, spacing: 8) {
+                    ForEach(imgs) { img in
+                        RemoteChatImageView(imageItem: img)
+                    }
                 }
             }
 

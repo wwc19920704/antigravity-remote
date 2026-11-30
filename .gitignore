@@ -1,5 +1,6 @@
 bridge/.bridge-token
 bridge/.project-names.json
+bridge/.push-config.json
 ios/build/
 ios/Payload/
 ios/*.ipa

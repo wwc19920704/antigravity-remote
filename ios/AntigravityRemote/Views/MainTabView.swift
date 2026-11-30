@@ -29,5 +29,10 @@ struct MainTabView: View {
                 selectedTab = 2
             }
         }
+        .onChange(of: api.pendingDeepLinkConversationId) {
+            if let target = api.pendingDeepLinkConversationId, !target.isEmpty {
+                selectedTab = 0
+            }
+        }
     }
 }

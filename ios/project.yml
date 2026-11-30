@@ -24,6 +24,7 @@ targets:
           NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true
         NSLocalNetworkUsageDescription: 用于连接局域网或 Tailscale 内电脑上运行的 Antigravity Remote Bridge 服务。
+        NSPhotoLibraryAddUsageDescription: 用于保存对话中的图片或截图到系统相册。
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft

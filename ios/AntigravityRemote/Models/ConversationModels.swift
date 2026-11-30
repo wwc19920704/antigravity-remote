@@ -178,10 +178,18 @@ struct TranscriptResponse: Codable, Sendable {
     let lastModel: String?
 }
 
+struct TranscriptImage: Codable, Identifiable, Hashable, Sendable {
+    var id: String { url }
+    let url: String
+    let caption: String?
+    let isExternal: Bool?
+}
+
 struct TranscriptMessage: Codable, Identifiable, Hashable, Sendable {
     let id: String
     let role: String
     let text: String
+    let images: [TranscriptImage]?
     let model: String?
     let toolNames: [String]?
     let timestamp: String?
@@ -189,6 +197,42 @@ struct TranscriptMessage: Codable, Identifiable, Hashable, Sendable {
     var isUser: Bool {
         role.lowercased() == "user"
     }
+}
+
+struct PushEventItem: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let seq: Int
+    let type: String
+    let conversationId: String
+    let projectName: String?
+    let title: String
+    let body: String
+    let timestamp: String?
+}
+
+struct SSEHelloPayload: Codable, Sendable {
+    let latestSeq: Int
+}
+
+struct NotificationsPollResponse: Codable, Sendable {
+    let latestSeq: Int
+    let events: [PushEventItem]
+}
+
+struct PushConfigPayload: Codable, Sendable {
+    var enabled: Bool
+    var webhookUrl: String
+    var notifyOnAssistantMessage: Bool
+    var notifyOnTaskComplete: Bool
+}
+
+struct PushTestResponse: Codable, Sendable {
+    let ok: Bool
+    let sseClients: Int?
+    let externalConfigured: Bool?
+    let externalDelivered: Bool?
+    let externalProvider: String?
+    let externalError: String?
 }
 
 struct UsageResponse: Codable, Sendable {

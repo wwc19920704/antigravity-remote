@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 /**
- * Antigravity Remote Bridge Server v2.0 (Zero-dependency Node.js 18+)
+ * Antigravity Remote Bridge Server v2.1 (Zero-dependency Node.js 18+)
  *
  * Features:
  * - Proxies ConversationService (List, Get, Create, Update, Delete)
  * - Groups conversations by Project & infers human-readable workspace folder names
  * - Discovers available Models + Reasoning Effort levels (low / medium / high)
- * - Seamless in-place conversation continuation (conversationGroupId stitching + auto-archiving idle predecessor so no duplicate sidebar threads appear)
+ * - Seamless in-place conversation continuation (Option 2: conversationGroupId stitching + auto-archiving idle predecessor)
+ * - Authenticated & HMAC-signed local image proxy (/api/media) + transcript image extraction (user uploads & assistant images)
+ * - Real-time Push Notifications: SSE stream (/api/events), catch-up polling (/api/notifications), and optional Bark / ntfy / ServerChan / Webhook relay
  * - Token & Model Usage analytics (/api/usage) aggregated from local transcripts
  */
 
@@ -27,6 +29,18 @@ const BRAIN_DIR =
 
 const TOKEN_FILE = path.join(__dirname, '.bridge-token');
 const PROJECT_NAMES_FILE = path.join(__dirname, '.project-names.json');
+const PUSH_CONFIG_FILE = path.join(__dirname, '.push-config.json');
+
+const ALLOWED_IMAGE_MIMES = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.heic': 'image/heic',
+  '.svg': 'image/svg+xml',
+};
 
 function loadOrCreateToken() {
   if (process.env.BRIDGE_TOKEN && process.env.BRIDGE_TOKEN.trim()) {
@@ -62,6 +76,48 @@ function saveCustomProjectNames(map) {
   } catch (_) {}
 }
 
+function loadPushConfig() {
+  const defaults = {
+    enabled: true,
+    webhookUrl: '',
+    notifyOnAssistantMessage: true,
+    notifyOnTaskComplete: true,
+  };
+  try {
+    if (fs.existsSync(PUSH_CONFIG_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PUSH_CONFIG_FILE, 'utf8'));
+      return {
+        enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
+        webhookUrl: typeof parsed.webhookUrl === 'string' ? parsed.webhookUrl.trim() : '',
+        notifyOnAssistantMessage:
+          typeof parsed.notifyOnAssistantMessage === 'boolean'
+            ? parsed.notifyOnAssistantMessage
+            : true,
+        notifyOnTaskComplete:
+          typeof parsed.notifyOnTaskComplete === 'boolean' ? parsed.notifyOnTaskComplete : true,
+      };
+    }
+  } catch (_) {}
+  return defaults;
+}
+
+function savePushConfig(cfg) {
+  const normalized = {
+    enabled: Boolean(cfg.enabled),
+    webhookUrl: typeof cfg.webhookUrl === 'string' ? cfg.webhookUrl.trim() : '',
+    notifyOnAssistantMessage:
+      cfg.notifyOnAssistantMessage !== undefined ? Boolean(cfg.notifyOnAssistantMessage) : true,
+    notifyOnTaskComplete:
+      cfg.notifyOnTaskComplete !== undefined ? Boolean(cfg.notifyOnTaskComplete) : true,
+  };
+  try {
+    fs.writeFileSync(PUSH_CONFIG_FILE, JSON.stringify(normalized, null, 2) + '\n', {
+      mode: 0o600,
+    });
+  } catch (_) {}
+  return normalized;
+}
+
 function getLocalIPv4s() {
   const ifaces = os.networkInterfaces();
   const ips = [];
@@ -93,7 +149,7 @@ function readBody(req) {
     let size = 0;
     req.on('data', (chunk) => {
       size += chunk.length;
-      if (size > 2 * 1024 * 1024) {
+      if (size > 5 * 1024 * 1024) {
         reject(new Error('Request body too large'));
         req.destroy();
         return;
@@ -113,14 +169,23 @@ function readBody(req) {
   });
 }
 
-function isAuthorized(req) {
-  const auth = req.headers['authorization'] || '';
-  if (!auth.startsWith('Bearer ')) return false;
-  const provided = auth.slice(7).trim();
-  const a = Buffer.from(provided);
+function isTokenMatch(provided) {
+  if (!provided || typeof provided !== 'string') return false;
+  const a = Buffer.from(provided.trim());
   const b = Buffer.from(BRIDGE_TOKEN);
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
+}
+
+function isAuthorized(req, parsedUrl) {
+  const auth = req.headers['authorization'] || '';
+  if (auth.startsWith('Bearer ') && isTokenMatch(auth.slice(7))) {
+    return true;
+  }
+  if (parsedUrl && parsedUrl.searchParams.get('token')) {
+    return isTokenMatch(parsedUrl.searchParams.get('token'));
+  }
+  return false;
 }
 
 async function callConversationService(method, payload) {
@@ -173,18 +238,172 @@ function getTranscriptPath(conversationId) {
   return path.join(BRAIN_DIR, safeId, '.system_generated', 'logs', 'transcript.jsonl');
 }
 
+// ============================================================================
+// Secure Image Signing & Extraction
+// ============================================================================
+
+function signMediaPath(absPath) {
+  return crypto.createHmac('sha256', BRIDGE_TOKEN).update(absPath).digest('hex').slice(0, 32);
+}
+
+function buildSignedMediaUrl(absPath) {
+  const encoded = Buffer.from(absPath, 'utf8').toString('base64url');
+  const sig = signMediaPath(absPath);
+  return `/api/media?p=${encoded}&sig=${sig}`;
+}
+
+function resolveLocalImageFile(rawRef, conversationId) {
+  if (!rawRef || typeof rawRef !== 'string') return null;
+  let candidate = rawRef.trim();
+  if (!candidate || /^https?:\/\//i.test(candidate) || candidate.startsWith('data:')) {
+    return null;
+  }
+
+  // Strip file:// scheme
+  if (/^file:\/\//i.test(candidate)) {
+    candidate = candidate.replace(/^file:\/\//i, '');
+    try {
+      candidate = decodeURIComponent(candidate);
+    } catch (_) {}
+    // Windows file:///C:/foo -> C:/foo
+    if (/^\/[a-zA-Z]:[\\/]/.test(candidate)) {
+      candidate = candidate.slice(1);
+    }
+  } else {
+    try {
+      if (candidate.includes('%')) candidate = decodeURIComponent(candidate);
+    } catch (_) {}
+    if (process.platform === 'win32' && /^\/[a-zA-Z]:[\\/]/.test(candidate)) {
+      candidate = candidate.slice(1);
+    }
+  }
+
+  let resolved = candidate;
+  if (!path.isAbsolute(resolved) && conversationId) {
+    const safeId = sanitizeId(conversationId);
+    if (safeId) {
+      resolved = path.join(BRAIN_DIR, safeId, resolved);
+    }
+  }
+  resolved = path.normalize(resolved);
+
+  const ext = path.extname(resolved).toLowerCase();
+  if (!ALLOWED_IMAGE_MIMES[ext]) return null;
+
+  try {
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+      return resolved;
+    }
+  } catch (_) {}
+  return null;
+}
+
+function extractImagesFromEntry(entry, conversationId) {
+  const found = [];
+  const seenKeys = new Set();
+
+  function addLocal(localPath, caption) {
+    const key = process.platform === 'win32' ? localPath.toLowerCase() : localPath;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    found.push({
+      url: buildSignedMediaUrl(localPath),
+      caption: caption || path.basename(localPath),
+      isExternal: false,
+    });
+  }
+
+  function addExternal(extUrl, caption) {
+    if (seenKeys.has(extUrl)) return;
+    seenKeys.add(extUrl);
+    found.push({
+      url: extUrl,
+      caption: caption || null,
+      isExternal: true,
+    });
+  }
+
+  // 1. Structured entry.media array (e.g. user uploaded screenshots or generated media)
+  if (Array.isArray(entry.media)) {
+    for (const m of entry.media) {
+      const uri = m && (m.uri || m.path || m.url);
+      if (!uri) continue;
+      if (/^https?:\/\//i.test(uri)) {
+        addExternal(uri, null);
+      } else {
+        const local = resolveLocalImageFile(uri, conversationId);
+        if (local) addLocal(local, null);
+      }
+    }
+  }
+
+  const content = typeof entry.content === 'string' ? entry.content : '';
+  if (!content) return found;
+
+  // 2. Uploaded image paths inside <ADDITIONAL_METADATA> (fallback when media field is truncated)
+  const metaMatch = content.match(/<ADDITIONAL_METADATA>([\s\S]*?)<\/ADDITIONAL_METADATA>/);
+  if (metaMatch) {
+    const metaBlock = metaMatch[1];
+    const lineRegex = /-\s+([^\r\n]+\.(?:png|jpe?g|webp|gif|bmp|heic|svg))/gi;
+    let m;
+    while ((m = lineRegex.exec(metaBlock)) !== null) {
+      const local = resolveLocalImageFile(m[1].trim(), conversationId);
+      if (local) addLocal(local, null);
+    }
+  }
+
+  // 3. Markdown images: ![alt](target)
+  const mdImgRegex = /!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+  let mdMatch;
+  while ((mdMatch = mdImgRegex.exec(content)) !== null) {
+    const alt = mdMatch[1].trim();
+    const target = mdMatch[2].trim();
+    if (/^https?:\/\//i.test(target)) {
+      addExternal(target, alt || null);
+    } else {
+      const local = resolveLocalImageFile(target, conversationId);
+      if (local) addLocal(local, alt || null);
+    }
+  }
+
+  // 4. Markdown file:/// links to image files in assistant output: [name.png](file:///.../name.png)
+  if (entry.type === 'PLANNER_RESPONSE') {
+    const fileLinkRegex = /(?<!!)\[([^\]]+)\]\((file:\/\/\/[^)\s]+\.(?:png|jpe?g|webp|gif|bmp|heic|svg))\)/gi;
+    let flMatch;
+    while ((flMatch = fileLinkRegex.exec(content)) !== null) {
+      const local = resolveLocalImageFile(flMatch[2], conversationId);
+      if (local) addLocal(local, flMatch[1].trim());
+    }
+  }
+
+  return found;
+}
+
+function cleanAssistantMarkdownImages(text) {
+  if (!text) return '';
+  // Remove local-path markdown image tags since they are rendered natively as image cards
+  return text
+    .replace(/!\[([^\]]*)\]\((?!https?:\/\/)[^)\s]+(?:\s+"[^"]*")?\)/g, (_, alt) =>
+      alt && alt.trim() ? `🖼 ${alt.trim()}` : ''
+    )
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+// ============================================================================
+// Project Naming, Transcript Parsing & Model Discovery
+// ============================================================================
+
 function inferProjectNameFromTranscript(conversationId) {
   const p = getTranscriptPath(conversationId);
   if (!p || !fs.existsSync(p)) return null;
   try {
     const raw = fs.readFileSync(p, 'utf8').slice(0, 60000);
-    // Pattern 1: Common workspace roots on Windows / macOS / Linux
     const wsMatch = raw.match(
       /(?:work[\\/]+antigravity|projects|repos|workspace|code|src|dev)[\\/]+([a-zA-Z0-9_.-]+)/i
     );
     if (wsMatch && wsMatch[1] && wsMatch[1] !== '.gemini') return wsMatch[1];
 
-    // Pattern 2: Mentioned directory name in prompt/response
     const cnMatch = raw.match(/项目目录名\s*[*`"'“”]*([a-zA-Z0-9_.-]+)/);
     if (cnMatch && cnMatch[1]) return cnMatch[1];
   } catch (_) {}
@@ -195,7 +414,6 @@ function resolveProjectNames(conversations) {
   const custom = loadCustomProjectNames();
   let changed = false;
 
-  // Seed default project ID from current workspace folder name (e.g., 'chat')
   if (DEFAULT_PROJECT_ID && !custom[DEFAULT_PROJECT_ID]) {
     const wsRoot = path.resolve(__dirname, '..', '..');
     const base = path.basename(wsRoot);
@@ -230,7 +448,6 @@ function cleanUserInputText(raw) {
       .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
       .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '');
   }
-  // Strip internal continuation context block so the user only sees their own prompt
   text = text.replace(/\[Context Chain\][\s\S]*?\[\/Context Chain\]\s*/g, '');
   return text.trim();
 }
@@ -271,26 +488,30 @@ function parseSingleTranscript(conversationId) {
       const entry = JSON.parse(line);
       if (entry.type === 'USER_INPUT' && entry.source === 'USER_EXPLICIT') {
         const text = cleanUserInputText(entry.content || '');
-        if (!text) continue;
+        const images = extractImagesFromEntry(entry, conversationId);
+        if (!text && images.length === 0) continue;
         messages.push({
           id: `${conversationId}-step-${entry.step_index ?? messages.length}`,
           role: 'user',
           text,
+          images,
           model: null,
           toolNames: [],
           timestamp: entry.created_at || null,
         });
       } else if (entry.type === 'PLANNER_RESPONSE' && entry.source === 'MODEL') {
-        const text = typeof entry.content === 'string' ? entry.content.trim() : '';
+        const rawText = typeof entry.content === 'string' ? entry.content.trim() : '';
+        const images = extractImagesFromEntry(entry, conversationId);
+        const text = cleanAssistantMarkdownImages(rawText);
         const toolNames = Array.isArray(entry.tool_calls)
           ? entry.tool_calls.map((t) => t && t.name).filter(Boolean)
           : [];
-        // Skip silent intermediate tool-only steps unless there is visible content
-        if (!text) continue;
+        if (!text && images.length === 0) continue;
         messages.push({
           id: `${conversationId}-step-${entry.step_index ?? messages.length}`,
           role: 'assistant',
           text,
+          images,
           model: entry.model ? formatModelDisplayName(entry.model) : null,
           rawModel: entry.model || null,
           toolNames,
@@ -308,36 +529,33 @@ async function readStitchedTranscript(conversationId, limit = 120) {
     targetConv = await callConversationService('GetConversation', { conversationId });
   } catch (_) {}
 
-  const groupId =
-    targetConv &&
-    targetConv.annotations &&
-    targetConv.annotations.conversationGroupId
-      ? targetConv.annotations.conversationGroupId
-      : null;
+  const lookupGroupId =
+    (targetConv &&
+      targetConv.annotations &&
+      targetConv.annotations.conversationGroupId) ||
+    conversationId;
 
   let chainIds = [conversationId];
   let lastRawModel = null;
 
-  if (groupId) {
-    try {
-      const allRes = await callConversationService('ListConversations', {
-        pageSize: 100,
-        includeArchived: true,
-      });
-      const members = (allRes.conversations || []).filter((c) => {
-        const g = c.annotations && c.annotations.conversationGroupId;
-        return g === groupId || c.id === groupId;
-      });
+  try {
+    const allRes = await callConversationService('ListConversations', {
+      pageSize: 100,
+      includeArchived: true,
+    });
+    const members = (allRes.conversations || []).filter((c) => {
+      const g = c.annotations && c.annotations.conversationGroupId;
+      return g === lookupGroupId || c.id === lookupGroupId;
+    });
+    if (members.length > 1) {
       members.sort((a, b) => {
         const ta = (a.metadata && a.metadata.createTime) || '';
         const tb = (b.metadata && b.metadata.createTime) || '';
         return ta.localeCompare(tb);
       });
-      if (members.length > 0) {
-        chainIds = members.map((m) => m.id);
-      }
-    } catch (_) {}
-  }
+      chainIds = members.map((m) => m.id);
+    }
+  } catch (_) {}
 
   const combined = [];
   for (const cid of chainIds) {
@@ -473,6 +691,276 @@ function resolveModelIdentifier(model, effort) {
   return `${m}-${e}`;
 }
 
+// ============================================================================
+// Real-Time Push Notification Engine (SSE + Polling + Bark / ntfy / Webhook)
+// ============================================================================
+
+let eventSeq = 0;
+const recentEvents = [];
+const sseClients = new Set();
+const convSnapshotMap = new Map();
+let watcherInitialized = false;
+let watcherBusy = false;
+
+async function deliverExternalWebhook(evt, cfgOverride) {
+  const cfg = cfgOverride || loadPushConfig();
+  if (!cfg.enabled || !cfg.webhookUrl) {
+    return { delivered: false };
+  }
+
+  const rawUrl = cfg.webhookUrl.trim();
+  const headerTitle = `Antigravity · ${evt.projectName || 'Remote'}`;
+  const subTitle = evt.title || '对话更新';
+  const bodyText = evt.body || '收到新消息';
+
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+
+    // 1. ntfy.sh (or self-hosted ntfy with /<topic> path)
+    if (host === 'ntfy.sh' || parsed.pathname.startsWith('/ntfy/')) {
+      const topic = parsed.pathname.replace(/^\/+|\/+$/g, '');
+      if (topic && !topic.includes('/')) {
+        const rootUrl = `${parsed.protocol}//${parsed.host}`;
+        const resp = await fetch(rootUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          body: JSON.stringify({
+            topic,
+            title: `${headerTitle} - ${subTitle}`,
+            message: bodyText,
+            priority: 4,
+            tags: ['robot'],
+          }),
+        });
+        if (!resp.ok) throw new Error(`ntfy HTTP ${resp.status}`);
+        return { delivered: true, provider: 'ntfy' };
+      }
+    }
+
+    // 2. ServerChan (sctapi.ftqq.com/<KEY>.send)
+    if (host.includes('ftqq.com')) {
+      const resp = await fetch(rawUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({
+          title: `${headerTitle}: ${subTitle}`,
+          desp: bodyText,
+        }),
+      });
+      if (!resp.ok) throw new Error(`ServerChan HTTP ${resp.status}`);
+      return { delivered: true, provider: 'serverchan' };
+    }
+
+    // 3. Bark (api.day.app/<KEY> or self-hosted Bark) & Generic Webhooks
+    const payload = {
+      title: headerTitle,
+      subtitle: subTitle,
+      body: bodyText,
+      group: 'Antigravity',
+      sound: 'minuet',
+      // Extra fields for Feishu / DingTalk / Slack / Discord / Custom Webhooks
+      msg_type: 'text',
+      content: `${headerTitle} [${subTitle}]\n${bodyText}`,
+      text: `${headerTitle} [${subTitle}]\n${bodyText}`,
+      event: evt,
+    };
+
+    const resp = await fetch(rawUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      throw new Error(`Push webhook HTTP ${resp.status}`);
+    }
+    return { delivered: true, provider: host.includes('day.app') ? 'bark' : 'webhook' };
+  } catch (err) {
+    return { delivered: false, error: err.message || String(err) };
+  }
+}
+
+function emitPushEvent({ type, conversationId, projectName, title, body }) {
+  eventSeq += 1;
+  const evt = {
+    id: `evt-${Date.now()}-${eventSeq}`,
+    seq: eventSeq,
+    type,
+    conversationId,
+    projectName: projectName || '未分组',
+    title: title || 'Antigravity',
+    body: (body || '').slice(0, 240),
+    timestamp: new Date().toISOString(),
+  };
+
+  recentEvents.push(evt);
+  if (recentEvents.length > 100) {
+    recentEvents.shift();
+  }
+
+  // Broadcast immediately to connected iOS SSE clients
+  const frame = `event: push\ndata: ${JSON.stringify(evt)}\n\n`;
+  for (const clientRes of sseClients) {
+    try {
+      clientRes.write(frame);
+    } catch (_) {
+      sseClients.delete(clientRes);
+    }
+  }
+
+  // Forward to optional external APNs relay (Bark / ntfy / Webhook)
+  const cfg = loadPushConfig();
+  if (cfg.enabled && cfg.webhookUrl) {
+    if (
+      (type === 'assistant_message' && cfg.notifyOnAssistantMessage) ||
+      (type === 'task_completed' && cfg.notifyOnTaskComplete) ||
+      type === 'test'
+    ) {
+      deliverExternalWebhook(evt, cfg).catch(() => {});
+    }
+  }
+
+  return evt;
+}
+
+async function pollConversationsForPushEvents() {
+  if (watcherBusy || !LS_ADDRESS || !CSRF_TOKEN) return;
+  watcherBusy = true;
+
+  try {
+    const res = await callConversationService('ListConversations', {
+      pageSize: 30,
+      includeArchived: false,
+    });
+    const convs = res.conversations || [];
+    const projectNames = resolveProjectNames(convs);
+
+    for (const c of convs) {
+      const id = c.id;
+      const runState = (c.state && c.state.runState) || 'RUN_STATE_IDLE';
+      const updateTime = (c.state && c.state.updateTime) || '';
+      const pid = (c.metadata && c.metadata.projectId) || '';
+      const projectName = pid ? projectNames[pid] || `项目 ${pid.slice(0, 6)}` : '未分组';
+      const title =
+        (c.annotations && c.annotations.title) ||
+        (c.state && c.state.summary) ||
+        `对话 ${id.slice(0, 8)}`;
+
+      const prev = convSnapshotMap.get(id);
+
+      if (!watcherInitialized) {
+        const msgs = parseSingleTranscript(id);
+        const lastAssistant = [...msgs].reverse().find((m) => m.role === 'assistant');
+        convSnapshotMap.set(id, {
+          runState,
+          updateTime,
+          lastAssistantId: lastAssistant ? lastAssistant.id : null,
+          lastNotifiedAt: 0,
+        });
+        continue;
+      }
+
+      if (!prev) {
+        const msgs = parseSingleTranscript(id);
+        const lastAssistant = [...msgs].reverse().find((m) => m.role === 'assistant');
+        const now = Date.now();
+        convSnapshotMap.set(id, {
+          runState,
+          updateTime,
+          lastAssistantId: lastAssistant ? lastAssistant.id : null,
+          lastNotifiedAt: lastAssistant ? now : 0,
+        });
+        if (lastAssistant) {
+          const preview =
+            lastAssistant.text ||
+            (lastAssistant.images && lastAssistant.images.length > 0
+              ? `[发送了 ${lastAssistant.images.length} 张图片]`
+              : '收到新回复');
+          emitPushEvent({
+            type: 'assistant_message',
+            conversationId: id,
+            projectName,
+            title,
+            body: preview.replace(/\s+/g, ' ').trim(),
+          });
+        }
+        continue;
+      }
+
+      const stateChanged = prev.runState !== runState || prev.updateTime !== updateTime;
+      if (stateChanged || runState === 'RUN_STATE_RUNNING') {
+        const msgs = parseSingleTranscript(id);
+        const lastAssistant = [...msgs].reverse().find((m) => m.role === 'assistant');
+        let firedMessageAlert = false;
+
+        if (lastAssistant && lastAssistant.id !== prev.lastAssistantId) {
+          prev.lastAssistantId = lastAssistant.id;
+          prev.lastNotifiedAt = Date.now();
+          firedMessageAlert = true;
+
+          const preview =
+            lastAssistant.text ||
+            (lastAssistant.images && lastAssistant.images.length > 0
+              ? `[发送了 ${lastAssistant.images.length} 张图片]`
+              : '收到新回复');
+          emitPushEvent({
+            type: 'assistant_message',
+            conversationId: id,
+            projectName,
+            title,
+            body: preview.replace(/\s+/g, ' ').trim(),
+          });
+        }
+
+        if (
+          prev.runState === 'RUN_STATE_RUNNING' &&
+          runState === 'RUN_STATE_IDLE' &&
+          !firedMessageAlert &&
+          Date.now() - (prev.lastNotifiedAt || 0) > 4000
+        ) {
+          prev.lastNotifiedAt = Date.now();
+          emitPushEvent({
+            type: 'task_completed',
+            conversationId: id,
+            projectName,
+            title,
+            body: (c.state && c.state.summary) || '✅ 当前任务已执行完毕',
+          });
+        }
+
+        prev.runState = runState;
+        prev.updateTime = updateTime;
+      }
+    }
+
+    if (!watcherInitialized) {
+      watcherInitialized = true;
+    }
+  } catch (_) {
+    // Ignore transient polling errors
+  } finally {
+    watcherBusy = false;
+  }
+}
+
+setInterval(pollConversationsForPushEvents, 3000);
+setTimeout(pollConversationsForPushEvents, 800);
+
+// Keep SSE connections alive across Wi-Fi / Tailscale NAT gateways
+setInterval(() => {
+  for (const clientRes of sseClients) {
+    try {
+      clientRes.write(': heartbeat\n\n');
+    } catch (_) {
+      sseClients.delete(clientRes);
+    }
+  }
+}, 15000);
+
+// ============================================================================
+// Usage Stats Analytics
+// ============================================================================
+
 async function computeUsageStats() {
   let conversations = [];
   try {
@@ -489,8 +977,10 @@ async function computeUsageStats() {
     const pid = (c.metadata && c.metadata.projectId) || 'ungrouped';
     convToProject[c.id] = {
       projectId: pid,
-      projectName: projectNames[pid] || (pid === 'ungrouped' ? '未分组' : `项目 ${pid.slice(0, 6)}`),
-      title: (c.annotations && c.annotations.title) || (c.state && c.state.summary) || c.id.slice(0, 8),
+      projectName:
+        projectNames[pid] || (pid === 'ungrouped' ? '未分组' : `项目 ${pid.slice(0, 6)}`),
+      title:
+        (c.annotations && c.annotations.title) || (c.state && c.state.summary) || c.id.slice(0, 8),
     };
   }
 
@@ -579,6 +1069,10 @@ async function computeUsageStats() {
   };
 }
 
+// ============================================================================
+// HTTP Server Routes
+// ============================================================================
+
 const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     return sendJson(res, 204, {});
@@ -591,7 +1085,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       service: 'antigravity-remote-bridge',
-      version: '2.0.0',
+      version: '2.1.0',
       hostname: os.hostname(),
       platform: os.platform(),
       lsConfigured: Boolean(LS_ADDRESS && CSRF_TOKEN),
@@ -599,11 +1093,135 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  if (!isAuthorized(req)) {
+  // GET /api/media?p=<base64url>&sig=<hmac> (HMAC-verified read-only image streaming)
+  if (req.method === 'GET' && pathname === '/api/media') {
+    const encodedPath = parsedUrl.searchParams.get('p') || '';
+    const providedSig = parsedUrl.searchParams.get('sig') || '';
+    if (!encodedPath || !providedSig) {
+      return sendJson(res, 400, { error: 'Missing media signature parameters' });
+    }
+
+    let decodedPath = '';
+    try {
+      decodedPath = Buffer.from(encodedPath, 'base64url').toString('utf8');
+    } catch {
+      return sendJson(res, 400, { error: 'Invalid media path encoding' });
+    }
+
+    const expectedSig = signMediaPath(decodedPath);
+    const sigBufA = Buffer.from(providedSig);
+    const sigBufB = Buffer.from(expectedSig);
+    if (sigBufA.length !== sigBufB.length || !crypto.timingSafeEqual(sigBufA, sigBufB)) {
+      return sendJson(res, 403, { error: 'Invalid media signature' });
+    }
+
+    const ext = path.extname(decodedPath).toLowerCase();
+    const mimeType = ALLOWED_IMAGE_MIMES[ext];
+    if (!mimeType) {
+      return sendJson(res, 403, { error: 'Unsupported media extension' });
+    }
+
+    try {
+      const stat = fs.statSync(decodedPath);
+      if (!stat.isFile() || stat.size > 30 * 1024 * 1024) {
+        return sendJson(res, 404, { error: 'Image unavailable or exceeds 30MB limit' });
+      }
+      res.writeHead(200, {
+        'Content-Type': mimeType,
+        'Content-Length': stat.size,
+        'Cache-Control': 'private, max-age=3600',
+        'Access-Control-Allow-Origin': '*',
+      });
+      fs.createReadStream(decodedPath).pipe(res);
+      return;
+    } catch {
+      return sendJson(res, 404, { error: 'Image file not found on host' });
+    }
+  }
+
+  if (!isAuthorized(req, parsedUrl)) {
     return sendJson(res, 401, { error: 'Unauthorized: invalid or missing Bearer token' });
   }
 
   try {
+    // GET /api/events (Real-time Server-Sent Events stream for instant mobile notifications)
+    if (req.method === 'GET' && pathname === '/api/events') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'Access-Control-Allow-Origin': '*',
+      });
+      res.write(`event: hello\ndata: ${JSON.stringify({ latestSeq: eventSeq })}\n\n`);
+      sseClients.add(res);
+      req.on('close', () => {
+        sseClients.delete(res);
+      });
+      return;
+    }
+
+    // GET /api/notifications?afterSeq=0 (Catch-up notification polling)
+    if (req.method === 'GET' && pathname === '/api/notifications') {
+      const afterSeqParam = parsedUrl.searchParams.get('afterSeq');
+      const afterSeq = afterSeqParam !== null ? Number(afterSeqParam) : eventSeq;
+      const missed = recentEvents.filter((e) => e.seq > afterSeq);
+      return sendJson(res, 200, {
+        latestSeq: eventSeq,
+        events: missed,
+      });
+    }
+
+    // GET & POST /api/push-config (Configure optional Bark / ntfy / Webhook relay)
+    if (pathname === '/api/push-config') {
+      if (req.method === 'GET') {
+        return sendJson(res, 200, loadPushConfig());
+      }
+      if (req.method === 'POST') {
+        const body = await readBody(req);
+        const saved = savePushConfig(body);
+        return sendJson(res, 200, saved);
+      }
+    }
+
+    // POST /api/push-test (Send test notification to both SSE & external webhook)
+    if (req.method === 'POST' && pathname === '/api/push-test') {
+      const body = await readBody(req);
+      const cfg = body && typeof body.webhookUrl === 'string' ? savePushConfig(body) : loadPushConfig();
+      const testEvt = {
+        id: `evt-test-${Date.now()}`,
+        seq: eventSeq + 1,
+        type: 'test',
+        conversationId: '',
+        projectName: '测试通知',
+        title: 'Antigravity 远程推送已连通 🎉',
+        body: '当电脑端 Antigravity 回复消息或完成任务时，手机将实时收到通知。',
+        timestamp: new Date().toISOString(),
+      };
+
+      // Emit to connected iOS app via SSE / poll
+      emitPushEvent({
+        type: 'test',
+        conversationId: '',
+        projectName: testEvt.projectName,
+        title: testEvt.title,
+        body: testEvt.body,
+      });
+
+      // Also test external webhook directly so we can report accurate delivery status
+      let externalResult = { delivered: false };
+      if (cfg.webhookUrl) {
+        externalResult = await deliverExternalWebhook(testEvt, { ...cfg, enabled: true });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        sseClients: sseClients.size,
+        externalConfigured: Boolean(cfg.webhookUrl),
+        externalDelivered: Boolean(externalResult.delivered),
+        externalProvider: externalResult.provider || null,
+        externalError: externalResult.error || null,
+      });
+    }
+
     // GET /api/models
     if (req.method === 'GET' && pathname === '/api/models') {
       return sendJson(res, 200, {
@@ -711,6 +1329,14 @@ const server = http.createServer(async (req, res) => {
 
       const data = await callConversationService('CreateConversation', payload);
       const conv = data.conversation;
+      if (conv && conv.id) {
+        convSnapshotMap.set(conv.id, {
+          runState: (conv.state && conv.state.runState) || 'RUN_STATE_RUNNING',
+          updateTime: (conv.state && conv.state.updateTime) || '',
+          lastAssistantId: null,
+          lastNotifiedAt: 0,
+        });
+      }
       const projectNames = loadCustomProjectNames();
       const pid = (conv && conv.metadata && conv.metadata.projectId) || '';
       return sendJson(res, 201, {
@@ -737,7 +1363,7 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      // POST /api/conversations/:id/messages -> Continue existing conversation seamlessly without duplicate sidebar entries
+      // POST /api/conversations/:id/messages -> Option 2: Stitch context via conversationGroupId & auto-archive idle predecessor
       if (subRoute === '/messages' && req.method === 'POST') {
         const body = await readBody(req);
         const userPrompt = String(body.prompt || '').trim();
@@ -767,7 +1393,9 @@ const server = http.createServer(async (req, res) => {
           const historyLines = recentTurns.map((m) => {
             const speaker = m.role === 'user' ? 'User' : 'Assistant';
             const snippet = m.text.length > 1200 ? m.text.slice(0, 1200) + '...' : m.text;
-            return `${speaker}: ${snippet}`;
+            const imgNote =
+              m.images && m.images.length > 0 ? ` [${m.images.length} image(s) attached]` : '';
+            return `${speaker}: ${snippet}${imgNote}`;
           });
           fullPrompt = `[Context Chain]\nPrevious turns in this conversation (${convId}):\n${historyLines.join('\n\n')}\n[/Context Chain]\n\n${userPrompt}`;
         }
@@ -787,7 +1415,15 @@ const server = http.createServer(async (req, res) => {
         const createdData = await callConversationService('CreateConversation', createPayload);
         let newConv = createdData.conversation;
 
-        // Bind new conversation to the same conversationGroupId and preserve pin/star
+        if (newConv && newConv.id) {
+          convSnapshotMap.set(newConv.id, {
+            runState: (newConv.state && newConv.state.runState) || 'RUN_STATE_RUNNING',
+            updateTime: (newConv.state && newConv.state.updateTime) || '',
+            lastAssistantId: null,
+            lastNotifiedAt: 0,
+          });
+        }
+
         const newAnnotations = {
           conversationGroupId: groupId,
         };
@@ -805,7 +1441,7 @@ const server = http.createServer(async (req, res) => {
           });
         } catch (_) {}
 
-        // Archive previous snapshot if idle so Desktop sidebar only shows ONE conversation
+        // Option 2: Auto-archive predecessor snapshot if idle so both Desktop and Mobile sidebars keep a single clean thread
         const prevRunState = prevConv.state && prevConv.state.runState;
         if (prevRunState !== 'RUN_STATE_RUNNING') {
           try {
@@ -883,7 +1519,7 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, HOST, () => {
   console.log('');
   console.log('=======================================================');
-  console.log('  Antigravity Remote Bridge Server v2.0 is running');
+  console.log('  Antigravity Remote Bridge Server v2.1 is running');
   console.log('=======================================================');
   console.log(`  Port:         ${PORT}`);
   console.log(`  LS Connected: ${LS_ADDRESS && CSRF_TOKEN ? 'YES (' + LS_ADDRESS + ')' : 'NO'}`);
