@@ -38,6 +38,9 @@ final class AntigravityAPIClient {
     }
 
     var conversations: [Conversation] = []
+    var projects: [ProjectItem] = []
+    var models: [ModelOption] = ModelOption.fallbackModels
+    var usage: UsageResponse?
     var isLoading = false
     var lastError: String?
     var healthStatus: HealthResponse?
@@ -57,8 +60,8 @@ final class AntigravityAPIClient {
         self.autoRefreshSeconds = savedRefresh > 0 ? savedRefresh : 5.0
 
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 30
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 45
         self.session = URLSession(configuration: config)
     }
 
@@ -122,6 +125,44 @@ final class AntigravityAPIClient {
         return status
     }
 
+    func refreshWorkspaceMetadata() async {
+        guard isConfigured else { return }
+        async let p: Void = fetchProjects()
+        async let m: Void = fetchModels()
+        _ = await (p, m)
+    }
+
+    func fetchProjects() async {
+        guard isConfigured else { return }
+        do {
+            let req = try makeRequest(path: "/api/projects")
+            let res = try await perform(req, as: ProjectsResponse.self)
+            self.projects = res.projects
+        } catch {
+            // Keep existing projects if transient error
+        }
+    }
+
+    func fetchModels() async {
+        guard isConfigured else { return }
+        do {
+            let req = try makeRequest(path: "/api/models")
+            let res = try await perform(req, as: ModelsResponse.self)
+            if !res.models.isEmpty {
+                self.models = res.models
+            }
+        } catch {
+            // Keep fallback models
+        }
+    }
+
+    func fetchUsage() async throws -> UsageResponse {
+        let req = try makeRequest(path: "/api/usage")
+        let res = try await perform(req, as: UsageResponse.self)
+        self.usage = res
+        return res
+    }
+
     func fetchConversations(includeArchived: Bool = false) async {
         guard isConfigured else {
             lastError = APIError.notConfigured.localizedDescription
@@ -132,8 +173,16 @@ final class AntigravityAPIClient {
         defer { isLoading = false }
 
         do {
-            let req = try makeRequest(path: "/api/conversations?pageSize=50&includeArchived=\(includeArchived)")
-            let res = try await perform(req, as: ListConversationsResponse.self)
+            async let convTask = perform(
+                try makeRequest(path: "/api/conversations?pageSize=80&includeArchived=\(includeArchived)"),
+                as: ListConversationsResponse.self
+            )
+            async let projTask: Void = fetchProjects()
+            async let modTask: Void = fetchModels()
+
+            let res = try await convTask
+            _ = await (projTask, modTask)
+
             let items = res.conversations ?? []
             self.conversations = items.sorted { lhs, rhs in
                 if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
@@ -149,15 +198,44 @@ final class AntigravityAPIClient {
         return try await perform(req, as: Conversation.self)
     }
 
-    func createConversation(title: String?, model: ModelTier, tags: [String], prompt: String?) async throws -> Conversation {
+    func createConversation(
+        title: String?,
+        modelId: String,
+        effort: ReasoningEffort?,
+        projectId: String?,
+        tags: [String],
+        prompt: String?
+    ) async throws -> Conversation {
         let payload = CreateConversationPayload(
             title: title?.isEmpty == true ? nil : title,
-            model: model.rawValue,
+            model: modelId,
+            effort: effort?.rawValue,
+            projectId: projectId?.isEmpty == true ? nil : projectId,
             tags: tags.isEmpty ? nil : tags,
             prompt: prompt?.isEmpty == true ? nil : prompt
         )
         let body = try JSONEncoder().encode(payload)
         let req = try makeRequest(path: "/api/conversations", method: "POST", body: body)
+        let res = try await perform(req, as: CreateConversationResponse.self)
+        await fetchConversations()
+        return res.conversation
+    }
+
+    func sendMessageInConversation(
+        conversationId: String,
+        prompt: String,
+        modelId: String,
+        effort: ReasoningEffort?,
+        projectId: String?
+    ) async throws -> Conversation {
+        let payload = SendMessagePayload(
+            prompt: prompt,
+            model: modelId,
+            effort: effort?.rawValue,
+            projectId: projectId?.isEmpty == true ? nil : projectId
+        )
+        let body = try JSONEncoder().encode(payload)
+        let req = try makeRequest(path: "/api/conversations/\(conversationId)/messages", method: "POST", body: body)
         let res = try await perform(req, as: CreateConversationResponse.self)
         await fetchConversations()
         return res.conversation
@@ -179,9 +257,8 @@ final class AntigravityAPIClient {
         conversations.removeAll { $0.id == id }
     }
 
-    func fetchTranscript(conversationId: String, limit: Int = 100) async throws -> [TranscriptMessage] {
+    func fetchTranscript(conversationId: String, limit: Int = 120) async throws -> TranscriptResponse {
         let req = try makeRequest(path: "/api/conversations/\(conversationId)/transcript?limit=\(limit)")
-        let res = try await perform(req, as: TranscriptResponse.self)
-        return res.messages
+        return try await perform(req, as: TranscriptResponse.self)
     }
 }

@@ -6,21 +6,27 @@ struct MainTabView: View {
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            ConversationListView()
+            ConversationListView(selectedTab: $selectedTab)
                 .tabItem {
-                    Label("对话", systemImage: "bubble.left.and.text.bubble.right.fill")
+                    Label("项目对话", systemImage: "folder.fill.badge.person.crop")
                 }
                 .tag(0)
+
+            UsageView()
+                .tabItem {
+                    Label("View Usage", systemImage: "chart.bar.xaxis")
+                }
+                .tag(1)
 
             SettingsView()
                 .tabItem {
                     Label("设置", systemImage: "gearshape.fill")
                 }
-                .tag(1)
+                .tag(2)
         }
         .onAppear {
             if !api.isConfigured {
-                selectedTab = 1
+                selectedTab = 2
             }
         }
     }

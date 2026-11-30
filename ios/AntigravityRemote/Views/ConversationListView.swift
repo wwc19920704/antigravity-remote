@@ -1,14 +1,20 @@
 import SwiftUI
 
+private struct ProjectSectionGroup: Identifiable {
+    let id: String
+    let name: String
+    let conversations: [Conversation]
+}
+
 struct ConversationListView: View {
     @Environment(AntigravityAPIClient.self) private var api
+    @Binding var selectedTab: Int
 
     @State private var searchText = ""
     @State private var includeArchived = false
     @State private var showingNewSheet = false
-    @State private var quickPrompt = ""
-    @State private var quickModel: ModelTier = .flash
-    @State private var isSendingQuick = false
+    @State private var presetProjectId: String?
+    @State private var collapsedProjects: Set<String> = []
     @State private var navigationPath = NavigationPath()
     @State private var errorMessage: String?
 
@@ -17,8 +23,44 @@ struct ConversationListView: View {
         guard !query.isEmpty else { return api.conversations }
         return api.conversations.filter { conv in
             conv.displayTitle.lowercased().contains(query) ||
+            conv.resolvedProjectName.lowercased().contains(query) ||
             (conv.state?.summary?.lowercased().contains(query) ?? false) ||
             conv.id.lowercased().contains(query)
+        }
+    }
+
+    private var groupedByProject: [ProjectSectionGroup] {
+        var dict: [String: [Conversation]] = [:]
+        var names: [String: String] = [:]
+
+        for p in api.projects {
+            names[p.id] = p.name
+        }
+
+        for conv in filteredConversations {
+            let key = conv.projectId.isEmpty ? "ungrouped" : conv.projectId
+            dict[key, default: []].append(conv)
+            if names[key] == nil {
+                names[key] = conv.resolvedProjectName
+            }
+        }
+
+        // Keep projects ordered by most recently updated conversation
+        return dict.map { key, convs in
+            let sorted = convs.sorted { lhs, rhs in
+                if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+                return (lhs.state?.updateTime ?? "") > (rhs.state?.updateTime ?? "")
+            }
+            return ProjectSectionGroup(
+                id: key,
+                name: names[key] ?? "未分组",
+                conversations: sorted
+            )
+        }
+        .sorted { lhs, rhs in
+            let lt = lhs.conversations.first?.state?.updateTime ?? ""
+            let rt = rhs.conversations.first?.state?.updateTime ?? ""
+            return lt > rt
         }
     }
 
@@ -32,15 +74,29 @@ struct ConversationListView: View {
                         description: Text("请先切换到「设置」页面，输入电脑端 Bridge 服务器地址和 Token。")
                     )
                 } else if api.isLoading && api.conversations.isEmpty {
-                    ProgressView("正在同步 Antigravity 对话...")
-                } else if filteredConversations.isEmpty {
-                    ContentUnavailableView(
-                        "暂无对话",
-                        systemImage: "tray",
-                        description: Text("在下方输入框直接输入指令发送，或点击右上角 + 号新建远程任务。")
-                    )
+                    ProgressView("正在同步项目与对话...")
                 } else {
                     List {
+                        // Top New Conversation Button (matching Desktop '+ New Conversation')
+                        Section {
+                            Button {
+                                presetProjectId = api.projects.first?.id
+                                showingNewSheet = true
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "plus.circle.fill")
+                                        .font(.title3)
+                                    Text("新建对话 (New Conversation)")
+                                        .fontWeight(.semibold)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption)
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.vertical, 4)
+                            }
+                        }
+
                         if let err = api.lastError {
                             Section {
                                 Label(err, systemImage: "exclamationmark.triangle.fill")
@@ -49,38 +105,95 @@ struct ConversationListView: View {
                             }
                         }
 
-                        ForEach(filteredConversations) { conv in
-                            NavigationLink(value: conv) {
-                                ConversationRow(conversation: conv)
+                        if groupedByProject.isEmpty {
+                            Section {
+                                Text("暂无对话，点击上方「新建对话」开始任务。")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
                             }
-                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                Button {
-                                    Task { await togglePin(conv) }
-                                } label: {
-                                    Label(conv.isPinned ? "取消置顶" : "置顶", systemImage: conv.isPinned ? "pin.slash" : "pin.fill")
-                                }
-                                .tint(.orange)
+                        } else {
+                            ForEach(groupedByProject) { group in
+                                Section {
+                                    if !collapsedProjects.contains(group.id) {
+                                        ForEach(group.conversations) { conv in
+                                            NavigationLink(value: conv) {
+                                                ConversationRow(conversation: conv)
+                                            }
+                                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                                                Button {
+                                                    Task { await togglePin(conv) }
+                                                } label: {
+                                                    Label(conv.isPinned ? "取消置顶" : "置顶", systemImage: conv.isPinned ? "pin.slash" : "pin.fill")
+                                                }
+                                                .tint(.orange)
 
-                                Button {
-                                    Task { await toggleStar(conv) }
-                                } label: {
-                                    Label(conv.isStarred ? "取消星标" : "星标", systemImage: conv.isStarred ? "star.slash" : "star.fill")
-                                }
-                                .tint(.yellow)
-                            }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) {
-                                    Task { await delete(conv) }
-                                } label: {
-                                    Label("删除", systemImage: "trash")
-                                }
+                                                Button {
+                                                    Task { await toggleStar(conv) }
+                                                } label: {
+                                                    Label(conv.isStarred ? "取消星标" : "星标", systemImage: conv.isStarred ? "star.slash" : "star.fill")
+                                                }
+                                                .tint(.yellow)
+                                            }
+                                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                                Button(role: .destructive) {
+                                                    Task { await delete(conv) }
+                                                } label: {
+                                                    Label("删除", systemImage: "trash")
+                                                }
 
-                                Button {
-                                    Task { await toggleArchive(conv) }
-                                } label: {
-                                    Label(conv.isArchived ? "恢复" : "归档", systemImage: conv.isArchived ? "tray.and.arrow.up" : "archivebox")
+                                                Button {
+                                                    Task { await toggleArchive(conv) }
+                                                } label: {
+                                                    Label(conv.isArchived ? "恢复" : "归档", systemImage: conv.isArchived ? "tray.and.arrow.up" : "archivebox")
+                                                }
+                                                .tint(.indigo)
+                                            }
+                                        }
+                                    }
+                                } header: {
+                                    HStack(spacing: 6) {
+                                        Button {
+                                            withAnimation {
+                                                if collapsedProjects.contains(group.id) {
+                                                    collapsedProjects.remove(group.id)
+                                                } else {
+                                                    collapsedProjects.insert(group.id)
+                                                }
+                                            }
+                                        } label: {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: collapsedProjects.contains(group.id) ? "folder" : "folder.fill")
+                                                    .foregroundStyle(.accent)
+                                                Text(group.name)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                    .textCase(nil)
+                                                Text("(\(group.conversations.count))")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                Image(systemName: collapsedProjects.contains(group.id) ? "chevron.right" : "chevron.down")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        Spacer()
+
+                                        if group.id != "ungrouped" {
+                                            Button {
+                                                presetProjectId = group.id
+                                                showingNewSheet = true
+                                            } label: {
+                                                Image(systemName: "plus")
+                                                    .font(.caption.weight(.bold))
+                                                    .padding(4)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .foregroundStyle(.accent)
+                                        }
+                                    }
                                 }
-                                .tint(.indigo)
                             }
                         }
                     }
@@ -90,44 +203,46 @@ struct ConversationListView: View {
                     }
                 }
             }
-            .safeAreaInset(edge: .bottom) {
-                if api.isConfigured {
-                    QuickCommandBar(
-                        text: $quickPrompt,
-                        model: $quickModel,
-                        isSending: isSendingQuick,
-                        placeholder: "输入指令远程发给 Antigravity..."
-                    ) {
-                        Task { await sendQuickCommand() }
-                    }
-                }
-            }
-            .navigationTitle("Antigravity")
+            .navigationTitle("Projects")
             .navigationDestination(for: Conversation.self) { conv in
                 ConversationDetailView(conversation: conv)
             }
-            .searchable(text: $searchText, prompt: "搜索对话标题或摘要")
+            .searchable(text: $searchText, prompt: "搜索项目或对话标题")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Menu {
                         Toggle("显示已归档对话", isOn: $includeArchived)
+                        Button {
+                            selectedTab = 1
+                        } label: {
+                            Label("View Usage (用量统计)", systemImage: "chart.bar.xaxis")
+                        }
                     } label: {
                         Image(systemName: "line.3.horizontal.decrease.circle")
                     }
                 }
 
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
+                        selectedTab = 1
+                    } label: {
+                        Image(systemName: "chart.bar.xaxis")
+                    }
+                    .disabled(!api.isConfigured)
+
+                    Button {
+                        presetProjectId = api.projects.first?.id
                         showingNewSheet = true
                     } label: {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.title3)
+                        Image(systemName: "square.and.pencil")
                     }
                     .disabled(!api.isConfigured)
                 }
             }
             .sheet(isPresented: $showingNewSheet) {
-                NewConversationSheet()
+                NewConversationSheet(initialProjectId: presetProjectId) { created in
+                    navigationPath.append(created)
+                }
             }
             .alert("操作失败", isPresented: Binding(
                 get: { errorMessage != nil },
@@ -142,26 +257,6 @@ struct ConversationListView: View {
                     await api.fetchConversations(includeArchived: includeArchived)
                 }
             }
-        }
-    }
-
-    private func sendQuickCommand() async {
-        let prompt = quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else { return }
-        isSendingQuick = true
-        defer { isSendingQuick = false }
-
-        do {
-            let created = try await api.createConversation(
-                title: nil,
-                model: quickModel,
-                tags: ["ios-remote"],
-                prompt: prompt
-            )
-            quickPrompt = ""
-            navigationPath.append(created)
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 
@@ -199,65 +294,6 @@ struct ConversationListView: View {
     }
 }
 
-struct QuickCommandBar: View {
-    @Binding var text: String
-    @Binding var model: ModelTier
-    let isSending: Bool
-    let placeholder: String
-    let onSend: () -> Void
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Menu {
-                ForEach(ModelTier.allCases) { tier in
-                    Button {
-                        model = tier
-                    } label: {
-                        HStack {
-                            Text(tier.displayName)
-                            if tier == model {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            } label: {
-                Text(model == .pro ? "Pro" : (model == .flashLite ? "Lite" : "Flash"))
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
-                    .background(.thinMaterial, in: Capsule())
-            }
-
-            TextField(placeholder, text: $text, axis: .vertical)
-                .lineLimit(1...4)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .submitLabel(.send)
-                .onSubmit {
-                    if !isSending && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        onSend()
-                    }
-                }
-
-            Button(action: onSend) {
-                if isSending {
-                    ProgressView()
-                        .frame(width: 32, height: 32)
-                } else {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 30))
-                }
-            }
-            .disabled(isSending || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial)
-    }
-}
-
 private struct ConversationRow: View {
     let conversation: Conversation
 
@@ -275,7 +311,7 @@ private struct ConversationRow: View {
                         .foregroundStyle(.yellow)
                 }
                 Text(conversation.displayTitle)
-                    .font(.headline)
+                    .font(.body.weight(.medium))
                     .lineLimit(1)
                 Spacer()
                 RunStateBadge(state: conversation.runStateEnum)
@@ -283,7 +319,7 @@ private struct ConversationRow: View {
 
             if let summary = conversation.state?.summary, !summary.isEmpty, summary != conversation.displayTitle {
                 Text(summary)
-                    .font(.subheadline)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
@@ -300,11 +336,11 @@ private struct ConversationRow: View {
                 }
                 Spacer()
                 Text(conversation.formattedUpdateTime)
-                    .font(.caption)
+                    .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 3)
     }
 }
 

@@ -19,11 +19,82 @@ struct CreateConversationResponse: Codable, Sendable {
     let conversation: Conversation
 }
 
+struct ProjectsResponse: Codable, Sendable {
+    let projects: [ProjectItem]
+}
+
+struct ProjectItem: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let conversationCount: Int?
+    let lastUpdateTime: String?
+}
+
+struct ModelsResponse: Codable, Sendable {
+    let models: [ModelOption]
+}
+
+struct ModelOption: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let supportsEffort: Bool
+    let efforts: [String]?
+    let defaultEffort: String?
+
+    static let fallbackModels: [ModelOption] = [
+        ModelOption(id: "gemini-4-carbon", name: "Gemini 4 Carbon", supportsEffort: true, efforts: ["low", "medium", "high"], defaultEffort: "low"),
+        ModelOption(id: "gemini-4-neon", name: "Gemini 4 Neon", supportsEffort: true, efforts: ["low", "medium", "high"], defaultEffort: "low"),
+        ModelOption(id: "claude-opus-5-5", name: "Claude Opus 5.5", supportsEffort: true, efforts: ["low", "medium", "high"], defaultEffort: "low"),
+        ModelOption(id: "flash", name: "Gemini Flash (均衡)", supportsEffort: false, efforts: [], defaultEffort: nil),
+        ModelOption(id: "pro", name: "Gemini Pro (深度)", supportsEffort: false, efforts: [], defaultEffort: nil),
+        ModelOption(id: "flash_lite", name: "Gemini Flash Lite (极速)", supportsEffort: false, efforts: [], defaultEffort: nil)
+    ]
+}
+
+enum ReasoningEffort: String, CaseIterable, Identifiable, Sendable {
+    case low = "low"
+    case medium = "medium"
+    case high = "high"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .low: return "Low (低)"
+        case .medium: return "Medium (中)"
+        case .high: return "High (高)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .low: return "Low"
+        case .medium: return "Med"
+        case .high: return "High"
+        }
+    }
+}
+
 struct Conversation: Codable, Identifiable, Hashable, Sendable {
     let id: String
     let metadata: ConversationMetadata?
     let annotations: ConversationAnnotations?
     let state: ConversationState?
+    let projectName: String?
+
+    var projectId: String {
+        metadata?.projectId ?? ""
+    }
+
+    var resolvedProjectName: String {
+        if let name = projectName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        if !projectId.isEmpty {
+            return "项目 \(projectId.prefix(6))"
+        }
+        return "未分组"
+    }
 
     var displayTitle: String {
         if let title = annotations?.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
@@ -101,32 +172,18 @@ enum RunState: String, Sendable {
     }
 }
 
-enum ModelTier: String, CaseIterable, Identifiable, Sendable {
-    case flashLite = "flash_lite"
-    case flash = "flash"
-    case pro = "pro"
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .flashLite: return "Flash Lite (极速)"
-        case .flash: return "Flash (均衡推荐)"
-        case .pro: return "Pro (深度推理)"
-        }
-    }
-}
-
 struct TranscriptResponse: Codable, Sendable {
     let conversationId: String
     let messages: [TranscriptMessage]
+    let lastModel: String?
 }
 
 struct TranscriptMessage: Codable, Identifiable, Hashable, Sendable {
     let id: String
     let role: String
     let text: String
-    let toolName: String?
+    let model: String?
+    let toolNames: [String]?
     let timestamp: String?
 
     var isUser: Bool {
@@ -134,11 +191,65 @@ struct TranscriptMessage: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+struct UsageResponse: Codable, Sendable {
+    let generatedAt: String?
+    let today: UsageBucket
+    let sevenDays: UsageBucket
+    let allTime: UsageBucket
+    let byModel: [ModelUsageItem]
+    let byProject: [ProjectUsageItem]
+}
+
+struct UsageBucket: Codable, Hashable, Sendable {
+    let inputTokens: Int
+    let cacheReadTokens: Int
+    let outputTokens: Int
+    let totalTokens: Int
+    let turns: Int
+
+    var cacheHitRatio: Double {
+        let denom = inputTokens + cacheReadTokens
+        guard denom > 0 else { return 0 }
+        return Double(cacheReadTokens) / Double(denom)
+    }
+}
+
+struct ModelUsageItem: Codable, Identifiable, Hashable, Sendable {
+    var id: String { model }
+    let model: String
+    let displayName: String
+    let inputTokens: Int
+    let cacheReadTokens: Int
+    let outputTokens: Int
+    let totalTokens: Int
+    let turns: Int
+}
+
+struct ProjectUsageItem: Codable, Identifiable, Hashable, Sendable {
+    var id: String { projectId }
+    let projectId: String
+    let projectName: String
+    let inputTokens: Int
+    let cacheReadTokens: Int
+    let outputTokens: Int
+    let totalTokens: Int
+    let turns: Int
+}
+
 struct CreateConversationPayload: Encodable, Sendable {
     let title: String?
     let model: String
+    let effort: String?
+    let projectId: String?
     let tags: [String]?
     let prompt: String?
+}
+
+struct SendMessagePayload: Encodable, Sendable {
+    let prompt: String
+    let model: String
+    let effort: String?
+    let projectId: String?
 }
 
 struct UpdateConversationPayload: Encodable, Sendable {

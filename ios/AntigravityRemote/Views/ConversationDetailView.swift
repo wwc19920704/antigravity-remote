@@ -8,45 +8,49 @@ struct ConversationDetailView: View {
     @State private var isLoadingTranscript = false
     @State private var showingRenameAlert = false
     @State private var newTitle = ""
-    @State private var followUpPrompt = ""
-    @State private var followUpModel: ModelTier = .flash
-    @State private var isSendingFollowUp = false
+
+    @State private var inputPrompt = ""
+    @State private var selectedProjectId: String = ""
+    @State private var selectedModelId: String = "gemini-4-carbon"
+    @State private var selectedEffort: ReasoningEffort = .low
+    @State private var hasInitializedSelectors = false
+    @State private var isSending = false
     @State private var errorMessage: String?
+
+    private var currentModelOption: ModelOption {
+        api.models.first(where: { $0.id == selectedModelId }) ?? ModelOption.fallbackModels[0]
+    }
+
+    private var currentProjectName: String {
+        if let found = api.projects.first(where: { $0.id == selectedProjectId }) {
+            return found.name
+        }
+        return conversation.resolvedProjectName
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
             List {
-                Section("状态与信息") {
+                Section {
                     HStack {
-                        Text("运行状态")
+                        Label(currentProjectName, systemImage: "folder.fill")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.accent)
                         Spacer()
                         RunStateBadge(state: conversation.runStateEnum)
                     }
-                    HStack {
-                        Text("对话 ID")
-                        Spacer()
-                        Text(conversation.id)
-                            .font(.caption.monospaced())
+                    if let summary = conversation.state?.summary, !summary.isEmpty, summary != conversation.displayTitle {
+                        Text(summary)
+                            .font(.caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    if let summary = conversation.state?.summary, !summary.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("摘要")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Text(summary)
-                                .font(.subheadline)
-                        }
                     }
                 }
 
-                Section("实时记录 (Transcript)") {
+                Section("对话内容") {
                     if isLoadingTranscript && messages.isEmpty {
-                        ProgressView("正在读取对话记录...")
+                        ProgressView("正在加载对话消息...")
                     } else if messages.isEmpty {
-                        Text("暂无可显示的本地记录（新任务启动后稍等片刻下拉刷新）。")
+                        Text("正在等待 Antigravity 响应，下拉可刷新最新输出...")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     } else {
@@ -63,13 +67,18 @@ struct ConversationDetailView: View {
                 await refreshAll()
             }
             .safeAreaInset(edge: .bottom) {
-                QuickCommandBar(
-                    text: $followUpPrompt,
-                    model: $followUpModel,
-                    isSending: isSendingFollowUp,
-                    placeholder: "发送新指令（将创建关联任务）..."
+                ConversationComposerBar(
+                    text: $inputPrompt,
+                    projects: api.projects,
+                    selectedProjectId: $selectedProjectId,
+                    currentProjectName: currentProjectName,
+                    models: api.models,
+                    selectedModelId: $selectedModelId,
+                    currentModel: currentModelOption,
+                    selectedEffort: $selectedEffort,
+                    isSending: isSending
                 ) {
-                    Task { await sendFollowUp() }
+                    Task { await sendInCurrentConversation() }
                 }
             }
             .onChange(of: messages.count) {
@@ -89,7 +98,7 @@ struct ConversationDetailView: View {
                         newTitle = conversation.displayTitle
                         showingRenameAlert = true
                     } label: {
-                        Label("重命名", systemImage: "pencil")
+                        Label("重命名对话", systemImage: "pencil")
                     }
 
                     Button {
@@ -130,6 +139,9 @@ struct ConversationDetailView: View {
             Text(errorMessage ?? "")
         }
         .task {
+            if !hasInitializedSelectors {
+                selectedProjectId = conversation.projectId
+            }
             await refreshAll()
             while !Task.isCancelled {
                 let interval = max(2.0, api.autoRefreshSeconds)
@@ -141,22 +153,44 @@ struct ConversationDetailView: View {
         }
     }
 
-    private func sendFollowUp() async {
-        let prompt = followUpPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else { return }
-        isSendingFollowUp = true
-        defer { isSendingFollowUp = false }
+    private func applyLastModelIfNeeded(_ rawModel: String?) {
+        guard !hasInitializedSelectors else { return }
+        hasInitializedSelectors = true
+        guard let rawModel, !rawModel.isEmpty else { return }
 
-        let contextPrompt = "继续任务「\(conversation.displayTitle)」(参考对话 \(conversation.id))：\n\(prompt)"
+        for effort in ReasoningEffort.allCases {
+            let suffix = "-\(effort.rawValue)"
+            if rawModel.hasSuffix(suffix) {
+                let base = String(rawModel.dropLast(suffix.count))
+                if api.models.contains(where: { $0.id == base }) {
+                    selectedModelId = base
+                    selectedEffort = effort
+                    return
+                }
+            }
+        }
+        if api.models.contains(where: { $0.id == rawModel }) {
+            selectedModelId = rawModel
+        }
+    }
+
+    private func sendInCurrentConversation() async {
+        let prompt = inputPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return }
+        isSending = true
+        defer { isSending = false }
+
         do {
-            let created = try await api.createConversation(
-                title: nil,
-                model: followUpModel,
-                tags: ["ios-remote"],
-                prompt: contextPrompt
+            // Stays inside the exact same dialog view & updates active conversation ID seamlessly
+            let updated = try await api.sendMessageInConversation(
+                conversationId: conversation.id,
+                prompt: prompt,
+                modelId: selectedModelId,
+                effort: currentModelOption.supportsEffort ? selectedEffort : nil,
+                projectId: selectedProjectId.isEmpty ? conversation.projectId : selectedProjectId
             )
-            followUpPrompt = ""
-            self.conversation = created
+            inputPrompt = ""
+            self.conversation = updated
             await refreshAll()
         } catch {
             errorMessage = error.localizedDescription
@@ -168,9 +202,11 @@ struct ConversationDetailView: View {
         defer { isLoadingTranscript = false }
         do {
             async let updatedConv = api.getConversation(id: conversation.id)
-            async let transcript = api.fetchTranscript(conversationId: conversation.id)
-            self.conversation = try await updatedConv
-            self.messages = try await transcript
+            async let transcriptRes = api.fetchTranscript(conversationId: conversation.id)
+            let (conv, trans) = try await (updatedConv, transcriptRes)
+            self.conversation = conv
+            self.messages = trans.messages
+            applyLastModelIfNeeded(trans.lastModel)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -212,19 +248,151 @@ struct ConversationDetailView: View {
     }
 }
 
+private struct ConversationComposerBar: View {
+    @Binding var text: String
+    let projects: [ProjectItem]
+    @Binding var selectedProjectId: String
+    let currentProjectName: String
+    let models: [ModelOption]
+    @Binding var selectedModelId: String
+    let currentModel: ModelOption
+    @Binding var selectedEffort: ReasoningEffort
+    let isSending: Bool
+    let onSend: () -> Void
+
+    var body: some View {
+        VStack(spacing: 8) {
+            // Top selector strip: Project + Model + Reasoning Effort
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    // 1. Project Picker
+                    if !projects.isEmpty {
+                        Menu {
+                            ForEach(projects) { proj in
+                                Button {
+                                    selectedProjectId = proj.id
+                                } label: {
+                                    HStack {
+                                        Text("📁 \(proj.name)")
+                                        if proj.id == selectedProjectId {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "folder.fill")
+                                Text(currentProjectName)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9))
+                            }
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
+                        }
+                    }
+
+                    // 2. Model Picker
+                    Menu {
+                        ForEach(models) { model in
+                            Button {
+                                selectedModelId = model.id
+                            } label: {
+                                HStack {
+                                    Text(model.name)
+                                    if model.id == selectedModelId {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "cpu")
+                            Text(currentModel.name)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9))
+                        }
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color(.tertiarySystemFill), in: Capsule())
+                    }
+
+                    // 3. Effort Picker (Low / Medium / High)
+                    if currentModel.supportsEffort {
+                        Menu {
+                            ForEach(ReasoningEffort.allCases) { effort in
+                                Button {
+                                    selectedEffort = effort
+                                } label: {
+                                    HStack {
+                                        Text(effort.label)
+                                        if effort == selectedEffort {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "brain")
+                                Text("推理: \(selectedEffort.shortLabel)")
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9))
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+
+            // Input row
+            HStack(spacing: 8) {
+                TextField("继续当前对话...", text: $text, axis: .vertical)
+                    .lineLimit(1...5)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+                Button(action: onSend) {
+                    if isSending {
+                        ProgressView()
+                            .frame(width: 32, height: 32)
+                    } else {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 32))
+                    }
+                }
+                .disabled(isSending || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(.horizontal, 12)
+        }
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
+    }
+}
+
 private struct TranscriptBubble: View {
     let message: TranscriptMessage
 
     var body: some View {
-        VStack(alignment: message.isUser ? .trailing : .leading, spacing: 4) {
+        VStack(alignment: message.isUser ? .trailing : .leading, spacing: 5) {
             HStack(spacing: 6) {
                 if !message.isUser {
-                    Text(message.role.uppercased())
+                    Text(message.model ?? "Antigravity")
                         .font(.caption2.bold())
                         .foregroundStyle(.secondary)
                 }
-                if let tool = message.toolName {
-                    Text("工具: \(tool)")
+                if let tools = message.toolNames, !tools.isEmpty {
+                    Text("工具×\(tools.count)")
                         .font(.caption2.monospaced())
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
