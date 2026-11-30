@@ -3,6 +3,9 @@ name: Build iOS IPA (Unsigned)
 on:
   push:
     branches: [ main, master ]
+    paths:
+      - 'ios/**'
+      - '.github/workflows/build-ios.yml'
   workflow_dispatch:
 
 jobs:

@@ -178,11 +178,13 @@ function inferProjectNameFromTranscript(conversationId) {
   if (!p || !fs.existsSync(p)) return null;
   try {
     const raw = fs.readFileSync(p, 'utf8').slice(0, 60000);
-    // Pattern 1: Workspace path like D:\work\antigravity\<project>\... or d:/work/antigravity/<project>
-    const workMatch = raw.match(/[a-zA-Z]:(?:\\+|\/+)work(?:\\+|\/+)antigravity(?:\\+|\/+)([a-zA-Z0-9_.-]+)/i);
-    if (workMatch && workMatch[1]) return workMatch[1];
+    // Pattern 1: Common workspace roots on Windows / macOS / Linux
+    const wsMatch = raw.match(
+      /(?:work[\\/]+antigravity|projects|repos|workspace|code|src|dev)[\\/]+([a-zA-Z0-9_.-]+)/i
+    );
+    if (wsMatch && wsMatch[1] && wsMatch[1] !== '.gemini') return wsMatch[1];
 
-    // Pattern 2: Mentioned directory name in Chinese prompt/response: 项目目录名 `xingce`
+    // Pattern 2: Mentioned directory name in prompt/response
     const cnMatch = raw.match(/项目目录名\s*[*`"'“”]*([a-zA-Z0-9_.-]+)/);
     if (cnMatch && cnMatch[1]) return cnMatch[1];
   } catch (_) {}
