@@ -5,6 +5,7 @@ struct ConversationDetailView: View {
 
     @State var conversation: Conversation
     @State private var messages: [TranscriptMessage] = []
+    @State private var liveStatus: LiveAgentStatus?
     @State private var isLoadingTranscript = false
     @State private var showingRenameAlert = false
     @State private var newTitle = ""
@@ -17,6 +18,8 @@ struct ConversationDetailView: View {
     @State private var isSending = false
     @State private var errorMessage: String?
 
+    private let bottomLiveAnchorId = "live-working-bottom-anchor"
+
     private var currentModelOption: ModelOption {
         api.models.first(where: { $0.id == selectedModelId }) ?? ModelOption.fallbackModels[0]
     }
@@ -26,6 +29,10 @@ struct ConversationDetailView: View {
             return found.name
         }
         return conversation.resolvedProjectName
+    }
+
+    private var isAgentWorking: Bool {
+        conversation.runStateEnum == .running || (liveStatus?.isRunning ?? false)
     }
 
     var body: some View {
@@ -39,26 +46,37 @@ struct ConversationDetailView: View {
                         Spacer()
                         RunStateBadge(state: conversation.runStateEnum)
                     }
-                    if let summary = conversation.state?.summary, !summary.isEmpty, summary != conversation.displayTitle {
+                    if let summary = conversation.state?.summary,
+                       !summary.isEmpty,
+                       summary != conversation.displayTitle,
+                       !summary.hasPrefix("[Context Chain]") {
                         Text(summary)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                Section("对话内容") {
-                    if isLoadingTranscript && messages.isEmpty {
+                Section("对话与执行状态") {
+                    if isLoadingTranscript && messages.isEmpty && !isAgentWorking {
                         ProgressView("正在加载对话消息...")
-                    } else if messages.isEmpty {
+                    } else if messages.isEmpty && !isAgentWorking {
                         Text("正在等待 Antigravity 响应，下拉可刷新最新输出...")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(messages) { msg in
-                            TranscriptBubble(message: msg)
+                            timelineRow(for: msg)
                                 .id(msg.id)
                                 .listRowSeparator(.hidden)
+                                .listRowInsets(EdgeInsets(top: 3, leading: 14, bottom: 3, trailing: 14))
                         }
+                    }
+
+                    if isAgentWorking {
+                        LiveAgentWorkingCardView(liveStatus: liveStatus)
+                            .id(bottomLiveAnchorId)
+                            .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 14, bottom: 6, trailing: 14))
                     }
                 }
             }
@@ -82,10 +100,11 @@ struct ConversationDetailView: View {
                 }
             }
             .onChange(of: messages.count) {
-                if let lastId = messages.last?.id {
-                    withAnimation {
-                        proxy.scrollTo(lastId, anchor: .bottom)
-                    }
+                scrollToBottom(proxy: proxy)
+            }
+            .onChange(of: isAgentWorking) {
+                if isAgentWorking {
+                    scrollToBottom(proxy: proxy)
                 }
             }
             .onChange(of: api.pushSignalCounter) {
@@ -155,11 +174,36 @@ struct ConversationDetailView: View {
             }
             await refreshAll()
             while !Task.isCancelled {
-                let interval = max(2.0, api.autoRefreshSeconds)
+                // Fast 1.8s polling when agent is actively working so focus/steps/approvals stream live!
+                let interval = isAgentWorking ? 1.8 : max(3.0, api.autoRefreshSeconds)
                 try? await Task.sleep(for: .seconds(interval))
-                if conversation.runStateEnum == .running {
+                if isAgentWorking {
                     await refreshAll()
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func timelineRow(for msg: TranscriptMessage) -> some View {
+        switch msg.resolvedKind {
+        case "activity_group":
+            ActivityGroupRowView(message: msg)
+        case "files_changed":
+            FilesChangedBarView(message: msg)
+        case "turn_footer":
+            TurnFooterBarView(message: msg)
+        default:
+            TranscriptBubble(message: msg)
+        }
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy) {
+        withAnimation {
+            if isAgentWorking {
+                proxy.scrollTo(bottomLiveAnchorId, anchor: .bottom)
+            } else if let lastId = messages.last?.id {
+                proxy.scrollTo(lastId, anchor: .bottom)
             }
         }
     }
@@ -217,6 +261,7 @@ struct ConversationDetailView: View {
             let (conv, trans) = try await (updatedConv, transcriptRes)
             self.conversation = conv
             self.messages = trans.messages
+            self.liveStatus = trans.liveStatus
             applyLastModelIfNeeded(trans.lastModel)
         } catch {
             errorMessage = error.localizedDescription
@@ -391,22 +436,15 @@ private struct TranscriptBubble: View {
 
     var body: some View {
         VStack(alignment: message.isUser ? .trailing : .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                if !message.isUser {
-                    Text(message.model ?? "Antigravity")
-                        .font(.caption2.bold())
-                        .foregroundStyle(.secondary)
-                }
-                if let tools = message.toolNames, !tools.isEmpty {
-                    Text("工具×\(tools.count)")
-                        .font(.caption2.monospaced())
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(.blue.opacity(0.12), in: Capsule())
-                        .foregroundStyle(.blue)
-                }
-                if message.isUser {
+            if message.isUser {
+                let ago = RelativeTimeHelper.shortAgo(from: message.timestamp)
+                HStack(spacing: 6) {
                     Spacer()
+                    if !ago.isEmpty {
+                        Text(ago)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
                     Text("我")
                         .font(.caption2.bold())
                         .foregroundStyle(.secondary)
@@ -422,17 +460,113 @@ private struct TranscriptBubble: View {
             }
 
             if !message.text.isEmpty {
-                Text(message.text)
-                    .font(.subheadline)
-                    .textSelection(.enabled)
-                    .padding(10)
-                    .background(
-                        message.isUser ? Color.accentColor.opacity(0.16) : Color(.secondarySystemBackground),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    )
+                if message.isUser {
+                    Text(message.text)
+                        .font(.subheadline)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(
+                            Color.accentColor.opacity(0.18),
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        )
+                } else {
+                    MarkdownMessageTextView(rawText: message.text)
+                        .padding(.vertical, 2)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: message.isUser ? .trailing : .leading)
         .padding(.vertical, 2)
+    }
+}
+
+private struct MarkdownMessageTextView: View {
+    let rawText: String
+
+    private var blocks: [MessageBlock] {
+        parseBlocks(rawText)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .code(let lang, let code):
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !lang.isEmpty {
+                            Text(lang)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        ScrollView(.horizontal, showsIndicators: true) {
+                            Text(code)
+                                .font(.system(size: 12, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                case .prose(let text):
+                    if let attr = try? AttributedString(
+                        markdown: text,
+                        options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+                    ) {
+                        Text(attr)
+                            .font(.subheadline)
+                            .textSelection(.enabled)
+                    } else {
+                        Text(text)
+                            .font(.subheadline)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        }
+    }
+
+    private enum MessageBlock {
+        case prose(String)
+        case code(String, String)
+    }
+
+    private func parseBlocks(_ input: String) -> [MessageBlock] {
+        var result: [MessageBlock] = []
+        let lines = input.components(separatedBy: "\n")
+        var inCode = false
+        var codeLang = ""
+        var buffer: [String] = []
+
+        for line in lines {
+            if line.hasPrefix("```") {
+                if inCode {
+                    result.append(.code(codeLang, buffer.joined(separator: "\n")))
+                    buffer.removeAll()
+                    inCode = false
+                    codeLang = ""
+                } else {
+                    if !buffer.isEmpty {
+                        let prose = buffer.joined(separator: "\n").trimmingCharacters(in: .newlines)
+                        if !prose.isEmpty { result.append(.prose(prose)) }
+                        buffer.removeAll()
+                    }
+                    inCode = true
+                    codeLang = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                }
+            } else {
+                buffer.append(line)
+            }
+        }
+
+        if !buffer.isEmpty {
+            let tail = buffer.joined(separator: "\n").trimmingCharacters(in: .newlines)
+            if !tail.isEmpty {
+                result.append(inCode ? .code(codeLang, tail) : .prose(tail))
+            }
+        }
+
+        return result
     }
 }

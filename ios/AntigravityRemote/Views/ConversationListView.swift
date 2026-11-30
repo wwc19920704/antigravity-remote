@@ -264,6 +264,13 @@ struct ConversationListView: View {
                     await api.fetchConversations(includeArchived: includeArchived)
                     await consumeDeepLinkIfNeeded()
                 }
+                while !Task.isCancelled {
+                    let hasRunning = api.conversations.contains(where: { $0.runStateEnum == .running })
+                    try? await Task.sleep(for: .seconds(hasRunning ? 2.5 : max(6.0, api.autoRefreshSeconds)))
+                    if api.isConfigured && hasRunning {
+                        await api.fetchConversations(includeArchived: includeArchived)
+                    }
+                }
             }
             .onChange(of: api.pendingDeepLinkConversationId) {
                 Task { await consumeDeepLinkIfNeeded() }
@@ -341,7 +348,29 @@ private struct ConversationRow: View {
                 RunStateBadge(state: conversation.runStateEnum)
             }
 
-            if let summary = conversation.state?.summary, !summary.isEmpty, summary != conversation.displayTitle {
+            if conversation.hasPendingApproval == true {
+                HStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                    Text("等待电脑端授权: \(conversation.pendingApprovalSummary ?? "执行命令")")
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.orange)
+                .lineLimit(1)
+            } else if conversation.runStateEnum == .running,
+                      let focus = conversation.activeFocus,
+                      !focus.isEmpty {
+                HStack(spacing: 5) {
+                    ProgressView()
+                        .scaleEffect(0.65)
+                    Text(focus)
+                        .font(.caption)
+                        .foregroundStyle(Color.accentColor)
+                        .lineLimit(1)
+                }
+            } else if let summary = conversation.state?.summary,
+                      !summary.isEmpty,
+                      summary != conversation.displayTitle,
+                      !summary.hasPrefix("[Context Chain]") {
                 Text(summary)
                     .font(.caption)
                     .foregroundStyle(.secondary)

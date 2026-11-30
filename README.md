@@ -21,6 +21,11 @@
 ### ✨ 核心功能
 
 - **📁 按项目分组管理对话**：与桌面端左侧栏一致，自动识别并按项目目录（Projects）分组展示所有对话，支持折叠/展开与搜索。
+- **⚡️ 桌面级完整对话与工作流回显**：
+  - **工具步骤折叠卡片**：还原桌面端 `Explored file, edited file >`、`Ran push changes to GitHub >` 等执行轨迹，点击可展开查看读取的文件行号、思考过程（Thinking）、执行的终端命令及输出。
+  - **代码变更对比（`Files Changed +X -Y` · `Review`）**：自动统计每轮修改的文件数与增删行数，点击 `Review` 即可在手机上查看红绿代码 Diff。
+  - **底栏快捷操作**：支持一键复制回复、👍/👎 标记、相对时间（`4m ago`）与执行耗时（`Worked for Xs`）显示。
+  - **Agent 实时工作状态与待授权提醒**：实时回显当前任务焦点（Focus）、步骤进度清单（Steps Checklist）与运行秒表；当电脑端命令等待点击 Allow 授权时，手机端即时高亮提示并发送推送提醒。
 - **🚀 新建与无缝续写对话**：支持在指定项目下新建对话，或在已有对话内直接继续发送指令（自动拼接多轮上下文并归档旧快照，避免侧边栏产生重复同名对话）。
 - **🖼 聊天图片与截图预览**：完整支持查看对话中上传的截图、AI 生成的本地图片及 Markdown 图片；点击图片可全屏双指缩放查看，并支持一键保存相册或转发分享。
 - **🔔 实时消息推送（双通道）**：
@@ -132,6 +137,8 @@ chmod +x start.sh
   国行 iPhone 未授予网络权限。请前往 iPhone **设置 -> Antigravity Remote -> 无线数据**，勾选 **「无线局域网与蜂窝数据」** 并开启 **「本地网络」**。
 - **测试连接提示 `LS Connected: NO`**：
   说明启动 `node server.js` 的终端没有包含 Antigravity 环境变量。请在 **Antigravity 软件内部的终端** 中启动 `start.ps1` / `start.sh`。
+- **手机下发命令后显示「等待电脑端授权执行命令」怎么办？**：
+  出于安全边界限制，Antigravity 官方未开放外部接口远程替你点击权限弹窗的 `Allow` 按钮。如果你出门在外希望手机发指令全程免点授权自动执行，只需在电脑端 Antigravity 左下角 **Settings -> Tool Execution Policy**（或项目级 **Auto-Execution Policy**）设为 **`always-proceed`**（或在电脑弹窗时勾选一次 **Always allow** 加入白名单）即可。
 
 ---
 ---
@@ -145,6 +152,10 @@ chmod +x start.sh
 ### ✨ Features
 
 - **📁 Project-Grouped Conversations**: Automatically groups threads by workspace folder (`Projects`), matching the Antigravity Desktop sidebar, with collapsible sections and search.
+- **⚡️ Desktop-Parity Timeline & Live Agent Status**:
+  - **Expandable Activity Groups**: Displays `Explored file, edited file >`, `Ran push changes to GitHub >`, thinking traces, executed commands, and terminal outputs inline.
+  - **Files Changed & Diff Review (`+X -Y` · `Review`)**: Summarizes modified files per turn with a built-in red/green code diff viewer sheet.
+  - **Turn Footer & Live Progress**: One-tap Copy, 👍/👎 feedback, relative timestamps (`4m ago`), `Worked for Xs` duration, live `update_focus` / `update_steps` checklists, and instant alerts when a desktop command awaits `Allow` approval (tip: set **Settings -> Tool Execution Policy** to `always-proceed` on Desktop for unattended mobile execution).
 - **🚀 Create & Seamlessly Continue Threads**: Start new tasks in any project or send follow-up prompts inside existing threads without creating duplicate entries in your sidebar.
 - **🖼 Rich Image & Screenshot Viewer**: Renders user-uploaded screenshots, locally generated images, and Markdown images right inside chat bubbles — complete with full-screen pinch-to-zoom, double-tap zoom, and native iOS Share / Save to Photos.
 - **🔔 Dual-Channel Push Notifications**:

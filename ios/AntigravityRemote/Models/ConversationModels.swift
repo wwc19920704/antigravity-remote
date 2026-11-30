@@ -81,6 +81,9 @@ struct Conversation: Codable, Identifiable, Hashable, Sendable {
     let annotations: ConversationAnnotations?
     let state: ConversationState?
     let projectName: String?
+    let activeFocus: String?
+    let hasPendingApproval: Bool?
+    let pendingApprovalSummary: String?
 
     var projectId: String {
         metadata?.projectId ?? ""
@@ -116,13 +119,39 @@ struct Conversation: Codable, Identifiable, Hashable, Sendable {
 
     var formattedUpdateTime: String {
         guard let raw = state?.updateTime ?? metadata?.createTime else { return "" }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let date = iso.date(from: raw) ?? ISO8601DateFormatter().date(from: raw)
-        guard let date else { return raw }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .short
-        return formatter.localizedString(for: date, relativeTo: .now)
+        return RelativeTimeHelper.shortAgo(from: raw)
+    }
+}
+
+enum RelativeTimeHelper {
+    static func parseISO(_ raw: String?) -> Date? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = isoFrac.date(from: raw) { return d }
+        return ISO8601DateFormatter().date(from: raw)
+    }
+
+    static func shortAgo(from raw: String?) -> String {
+        guard let date = parseISO(raw) else { return "" }
+        let secs = max(0, Int(Date().timeIntervalSince(date)))
+        if secs < 45 { return "just now" }
+        if secs < 3600 { return "\(secs / 60)m ago" }
+        if secs < 86400 { return "\(secs / 3600)h ago" }
+        return "\(secs / 86400)d ago"
+    }
+
+    static func formatWorkedDuration(_ seconds: Int?) -> String? {
+        guard let seconds, seconds >= 2 else { return nil }
+        if seconds < 60 {
+            return "Worked for \(seconds)s"
+        }
+        let mins = seconds / 60
+        let rem = seconds % 60
+        if rem == 0 {
+            return "Worked for \(mins)m"
+        }
+        return "Worked for \(mins)m \(rem)s"
     }
 }
 
@@ -176,6 +205,59 @@ struct TranscriptResponse: Codable, Sendable {
     let conversationId: String
     let messages: [TranscriptMessage]
     let lastModel: String?
+    let liveStatus: LiveAgentStatus?
+}
+
+struct LiveAgentStatus: Codable, Hashable, Sendable {
+    let isRunning: Bool
+    let focus: String?
+    let steps: [AgentStepItem]?
+    let activeToolSummary: String?
+    let latestThinking: String?
+    let startedAt: String?
+    let pendingApproval: PendingCommandApproval?
+}
+
+struct AgentStepItem: Codable, Identifiable, Hashable, Sendable {
+    var id: String { title }
+    let title: String
+    let status: String
+}
+
+struct PendingCommandApproval: Codable, Hashable, Sendable {
+    let stepKey: String?
+    let toolName: String?
+    let summary: String
+    let commandLine: String
+    let bypassSandbox: Bool?
+    let waitingSince: String?
+}
+
+struct ActivityDetailItem: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let toolName: String
+    let icon: String?
+    let title: String
+    let subtitle: String?
+    let command: String?
+    let output: String?
+    let additions: Int?
+    let deletions: Int?
+    let status: String?
+}
+
+struct ChangedFileHunk: Codable, Hashable, Sendable {
+    let removed: String
+    let added: String
+}
+
+struct ChangedFileItem: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let path: String
+    let fileName: String
+    let additions: Int
+    let deletions: Int
+    let hunks: [ChangedFileHunk]?
 }
 
 struct TranscriptImage: Codable, Identifiable, Hashable, Sendable {
@@ -187,15 +269,26 @@ struct TranscriptImage: Codable, Identifiable, Hashable, Sendable {
 
 struct TranscriptMessage: Codable, Identifiable, Hashable, Sendable {
     let id: String
+    let kind: String?
     let role: String
     let text: String
     let images: [TranscriptImage]?
     let model: String?
     let toolNames: [String]?
     let timestamp: String?
+    let activityItems: [ActivityDetailItem]?
+    let thinkingSnippets: [String]?
+    let totalAdditions: Int?
+    let totalDeletions: Int?
+    let changedFiles: [ChangedFileItem]?
+    let workedSeconds: Int?
 
     var isUser: Bool {
-        role.lowercased() == "user"
+        (kind ?? role).lowercased() == "user"
+    }
+
+    var resolvedKind: String {
+        kind ?? (isUser ? "user" : "assistant")
     }
 }
 
@@ -224,6 +317,7 @@ struct PushConfigPayload: Codable, Sendable {
     var webhookUrl: String
     var notifyOnAssistantMessage: Bool
     var notifyOnTaskComplete: Bool
+    var notifyOnApprovalNeeded: Bool?
 }
 
 struct PushTestResponse: Codable, Sendable {

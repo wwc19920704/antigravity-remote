@@ -13,6 +13,7 @@ struct SettingsView: View {
     @State private var webhookUrl = ""
     @State private var notifyOnMessage = true
     @State private var notifyOnComplete = true
+    @State private var notifyOnApproval = true
     @State private var isTestingPush = false
     @State private var pushStatusMessage: String?
     @State private var pushStatusOK = false
@@ -98,6 +99,7 @@ struct SettingsView: View {
                         .font(.subheadline)
 
                     Toggle("AI 发送新消息时推送", isOn: $notifyOnMessage)
+                    Toggle("命令等待电脑授权时推送提醒", isOn: $notifyOnApproval)
                     Toggle("任务运行完成时推送", isOn: $notifyOnComplete)
 
                     Button {
@@ -174,6 +176,7 @@ struct SettingsView: View {
             webhookUrl = cfg.webhookUrl
             notifyOnMessage = cfg.notifyOnAssistantMessage
             notifyOnComplete = cfg.notifyOnTaskComplete
+            notifyOnApproval = cfg.notifyOnApprovalNeeded ?? true
         }
     }
 
@@ -191,7 +194,8 @@ struct SettingsView: View {
             enabled: externalPushEnabled,
             webhookUrl: webhookUrl.trimmingCharacters(in: .whitespacesAndNewlines),
             notifyOnAssistantMessage: notifyOnMessage,
-            notifyOnTaskComplete: notifyOnComplete
+            notifyOnTaskComplete: notifyOnComplete,
+            notifyOnApprovalNeeded: notifyOnApproval
         )
 
         do {

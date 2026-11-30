@@ -1,15 +1,19 @@
 #!/usr/bin/env node
 /**
- * Antigravity Remote Bridge Server v2.1 (Zero-dependency Node.js 18+)
+ * Antigravity Remote Bridge Server v2.2 (Zero-dependency Node.js 18+)
  *
  * Features:
  * - Proxies ConversationService (List, Get, Create, Update, Delete)
  * - Groups conversations by Project & infers human-readable workspace folder names
- * - Discovers available Models + Reasoning Effort levels (low / medium / high)
- * - Seamless in-place conversation continuation (Option 2: conversationGroupId stitching + auto-archiving idle predecessor)
- * - Authenticated & HMAC-signed local image proxy (/api/media) + transcript image extraction (user uploads & assistant images)
- * - Real-time Push Notifications: SSE stream (/api/events), catch-up polling (/api/notifications), and optional Bark / ntfy / ServerChan / Webhook relay
- * - Token & Model Usage analytics (/api/usage) aggregated from local transcripts
+ * - Full Desktop-parity Timeline Parsing:
+ *     1. Expandable Tool Activity Groups ("Explored file, edited file >", "Ran push changes to GitHub >")
+ *     2. Turn-level Files Changed summary + unified hunks ("1 file changed +19 -11 > [Review]")
+ *     3. Turn Footer metadata (copyable text, relative timestamp, "Worked for Xs")
+ *     4. Live Agent Working Status (current update_focus, update_steps checklist, thinking, active tool)
+ *     5. Pending Command Execution Approval detection + instant mobile push alerts
+ * - Authenticated & HMAC-signed local image proxy (/api/media)
+ * - Real-time Push Notifications: SSE (/api/events), catch-up poll (/api/notifications), Bark / ntfy / Webhook
+ * - Token & Model Usage analytics (/api/usage)
  */
 
 const http = require('node:http');
@@ -82,6 +86,7 @@ function loadPushConfig() {
     webhookUrl: '',
     notifyOnAssistantMessage: true,
     notifyOnTaskComplete: true,
+    notifyOnApprovalNeeded: true,
   };
   try {
     if (fs.existsSync(PUSH_CONFIG_FILE)) {
@@ -95,6 +100,8 @@ function loadPushConfig() {
             : true,
         notifyOnTaskComplete:
           typeof parsed.notifyOnTaskComplete === 'boolean' ? parsed.notifyOnTaskComplete : true,
+        notifyOnApprovalNeeded:
+          typeof parsed.notifyOnApprovalNeeded === 'boolean' ? parsed.notifyOnApprovalNeeded : true,
       };
     }
   } catch (_) {}
@@ -109,6 +116,8 @@ function savePushConfig(cfg) {
       cfg.notifyOnAssistantMessage !== undefined ? Boolean(cfg.notifyOnAssistantMessage) : true,
     notifyOnTaskComplete:
       cfg.notifyOnTaskComplete !== undefined ? Boolean(cfg.notifyOnTaskComplete) : true,
+    notifyOnApprovalNeeded:
+      cfg.notifyOnApprovalNeeded !== undefined ? Boolean(cfg.notifyOnApprovalNeeded) : true,
   };
   try {
     fs.writeFileSync(PUSH_CONFIG_FILE, JSON.stringify(normalized, null, 2) + '\n', {
@@ -259,13 +268,11 @@ function resolveLocalImageFile(rawRef, conversationId) {
     return null;
   }
 
-  // Strip file:// scheme
   if (/^file:\/\//i.test(candidate)) {
     candidate = candidate.replace(/^file:\/\//i, '');
     try {
       candidate = decodeURIComponent(candidate);
     } catch (_) {}
-    // Windows file:///C:/foo -> C:/foo
     if (/^\/[a-zA-Z]:[\\/]/.test(candidate)) {
       candidate = candidate.slice(1);
     }
@@ -323,7 +330,6 @@ function extractImagesFromEntry(entry, conversationId) {
     });
   }
 
-  // 1. Structured entry.media array (e.g. user uploaded screenshots or generated media)
   if (Array.isArray(entry.media)) {
     for (const m of entry.media) {
       const uri = m && (m.uri || m.path || m.url);
@@ -340,7 +346,6 @@ function extractImagesFromEntry(entry, conversationId) {
   const content = typeof entry.content === 'string' ? entry.content : '';
   if (!content) return found;
 
-  // 2. Uploaded image paths inside <ADDITIONAL_METADATA> (fallback when media field is truncated)
   const metaMatch = content.match(/<ADDITIONAL_METADATA>([\s\S]*?)<\/ADDITIONAL_METADATA>/);
   if (metaMatch) {
     const metaBlock = metaMatch[1];
@@ -352,7 +357,6 @@ function extractImagesFromEntry(entry, conversationId) {
     }
   }
 
-  // 3. Markdown images: ![alt](target)
   const mdImgRegex = /!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
   let mdMatch;
   while ((mdMatch = mdImgRegex.exec(content)) !== null) {
@@ -366,9 +370,9 @@ function extractImagesFromEntry(entry, conversationId) {
     }
   }
 
-  // 4. Markdown file:/// links to image files in assistant output: [name.png](file:///.../name.png)
   if (entry.type === 'PLANNER_RESPONSE') {
-    const fileLinkRegex = /(?<!!)\[([^\]]+)\]\((file:\/\/\/[^)\s]+\.(?:png|jpe?g|webp|gif|bmp|heic|svg))\)/gi;
+    const fileLinkRegex =
+      /(?<!!)\[([^\]]+)\]\((file:\/\/\/[^)\s]+\.(?:png|jpe?g|webp|gif|bmp|heic|svg))\)/gi;
     let flMatch;
     while ((flMatch = fileLinkRegex.exec(content)) !== null) {
       const local = resolveLocalImageFile(flMatch[2], conversationId);
@@ -381,7 +385,6 @@ function extractImagesFromEntry(entry, conversationId) {
 
 function cleanAssistantMarkdownImages(text) {
   if (!text) return '';
-  // Remove local-path markdown image tags since they are rendered natively as image cards
   return text
     .replace(/!\[([^\]]*)\]\((?!https?:\/\/)[^)\s]+(?:\s+"[^"]*")?\)/g, (_, alt) =>
       alt && alt.trim() ? `🖼 ${alt.trim()}` : ''
@@ -391,7 +394,549 @@ function cleanAssistantMarkdownImages(text) {
 }
 
 // ============================================================================
-// Project Naming, Transcript Parsing & Model Discovery
+// Rich Transcript, Tool Activity, File Diffs & Live Status Parser
+// ============================================================================
+
+function parseToolArg(val) {
+  if (typeof val !== 'string') return val;
+  try {
+    return JSON.parse(val);
+  } catch {
+    return val;
+  }
+}
+
+function stripGenericTimestamps(rawContent) {
+  if (!rawContent || typeof rawContent !== 'string') return '';
+  return rawContent
+    .replace(/^(?:Created At: [^\r\n]+\r?\n|Completed At: [^\r\n]+\r?\n)+/g, '')
+    .trim();
+}
+
+function extractCompletedAtMs(rawContent, fallbackIso) {
+  if (typeof rawContent === 'string') {
+    const m = rawContent.match(/Completed At:\s*([^\r\n]+)/);
+    if (m && m[1]) {
+      const parsed = Date.parse(m[1].trim());
+      if (!Number.isNaN(parsed)) return parsed;
+    }
+  }
+  if (fallbackIso) {
+    const parsed = Date.parse(fallbackIso);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  return 0;
+}
+
+function lowerFirstForCommand(str) {
+  if (!str) return '';
+  if (str.length >= 2 && /[A-Z]/.test(str[0]) && /[a-z]/.test(str[1])) {
+    return str[0].toLowerCase() + str.slice(1);
+  }
+  return str;
+}
+
+function summarizeActivityBatch(items) {
+  const readFiles = new Set();
+  const editFiles = new Set();
+  let searchCount = 0;
+  const cmdItems = [];
+  let taskOps = 0;
+  let subagentOps = 0;
+
+  for (const it of items) {
+    const name = it.toolName;
+    if (name === 'read_file' || name === 'read_resource' || name === 'list_resources') {
+      readFiles.add(it.fileKey || it.id);
+    } else if (name.includes('search') || name.includes('get_doc')) {
+      searchCount += 1;
+    } else if (name === 'edit_file' || name === 'write_file') {
+      editFiles.add(it.fileKey || it.id);
+    } else if (name === 'run_command') {
+      cmdItems.push(it);
+    } else if (name === 'manage_task') {
+      taskOps += 1;
+    } else if (name === 'invoke_subagent' || name === 'send_message' || name === 'run_workflow') {
+      subagentOps += 1;
+    } else {
+      taskOps += 1;
+    }
+  }
+
+  // Exact Desktop phrasing for single command execution: "Ran push changes to GitHub"
+  if (
+    cmdItems.length === 1 &&
+    readFiles.size === 0 &&
+    editFiles.size === 0 &&
+    searchCount === 0 &&
+    taskOps === 0 &&
+    subagentOps === 0
+  ) {
+    const label = cmdItems[0].rawSummary || cmdItems[0].title || 'command';
+    return `Ran ${lowerFirstForCommand(label)}`;
+  }
+
+  const parts = [];
+  const totalReads = readFiles.size + searchCount;
+  const totalCmds = cmdItems.length;
+
+  if (totalReads > 0 || (taskOps > 0 && totalCmds > 0 && editFiles.size === 0)) {
+    if (totalCmds > 0 && editFiles.size === 0) {
+      parts.push('explored');
+    } else if (readFiles.size === 1 && searchCount === 0) {
+      parts.push('explored file');
+    } else if (readFiles.size > 1) {
+      parts.push(`explored ${readFiles.size} files`);
+    } else {
+      parts.push('explored');
+    }
+  }
+
+  if (editFiles.size > 0) {
+    parts.push(editFiles.size === 1 ? 'edited file' : `edited ${editFiles.size} files`);
+  }
+
+  if (totalCmds > 0) {
+    parts.push(totalCmds === 1 ? 'ran command' : 'ran commands');
+  } else if (taskOps > 0 && parts.length === 0) {
+    parts.push('managed tasks');
+  }
+
+  if (subagentOps > 0) {
+    parts.push(subagentOps === 1 ? 'ran subagent' : 'ran subagents');
+  }
+
+  if (parts.length === 0) {
+    return 'Executed steps';
+  }
+
+  const joined = parts.join(', ');
+  return joined.charAt(0).toUpperCase() + joined.slice(1);
+}
+
+function isScratchOrInternalFile(filePath) {
+  if (!filePath) return true;
+  const norm = filePath.replace(/\\/g, '/').toLowerCase();
+  return norm.includes('/.gemini/') && norm.includes('/scratch/');
+}
+
+function parseSingleTranscriptDetailed(conversationId, isConversationRunning = false) {
+  const transcriptPath = getTranscriptPath(conversationId);
+  if (!transcriptPath || !fs.existsSync(transcriptPath)) {
+    return {
+      items: [],
+      lastModel: null,
+      liveStatus: null,
+    };
+  }
+
+  const raw = fs.readFileSync(transcriptPath, 'utf8');
+  const rawLines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const entries = [];
+  for (const l of rawLines) {
+    try {
+      entries.push(JSON.parse(l));
+    } catch (_) {}
+  }
+
+  const timeline = [];
+  let lastRawModel = null;
+  let lastFormattedModel = null;
+
+  // Turn-scoped accumulators (reset on each USER_INPUT)
+  let pendingActivityItems = [];
+  let pendingThinkings = [];
+  let turnChangedFilesMap = new Map(); // normKey -> { id, path, fileName, additions, deletions, hunks }
+  let turnAssistantTexts = [];
+  let turnStartMs = 0;
+  let turnEndMs = 0;
+  let turnLastStepIndex = 0;
+
+  // Live working status accumulators for current running turn
+  let liveFocus = null;
+  let liveSteps = [];
+  let latestThinking = null;
+  let activeToolSummary = null;
+  let pendingApproval = null;
+
+  function flushActivityGroup(anchorStep) {
+    if (pendingActivityItems.length === 0 && pendingThinkings.length === 0) return;
+    if (pendingActivityItems.length === 0) {
+      pendingThinkings = [];
+      return;
+    }
+    const groupTitle = summarizeActivityBatch(pendingActivityItems);
+    timeline.push({
+      id: `${conversationId}-act-${anchorStep}-${timeline.length}`,
+      kind: 'activity_group',
+      role: 'assistant',
+      text: groupTitle,
+      images: [],
+      model: lastFormattedModel,
+      rawModel: lastRawModel,
+      toolNames: pendingActivityItems.map((x) => x.toolName),
+      timestamp: null,
+      activityItems: pendingActivityItems.map(({ fileKey, rawSummary, ...rest }) => rest),
+      thinkingSnippets: pendingThinkings.slice(-3),
+    });
+    pendingActivityItems = [];
+    pendingThinkings = [];
+  }
+
+  function flushTurnEnd(isFinalOpenTurn) {
+    flushActivityGroup(turnLastStepIndex);
+
+    // If the conversation is still actively running on the very last turn, don't emit final turn footer yet
+    if (isFinalOpenTurn && isConversationRunning) {
+      return;
+    }
+
+    const changedFiles = Array.from(turnChangedFilesMap.values());
+    if (changedFiles.length > 0) {
+      let totalAdd = 0;
+      let totalDel = 0;
+      for (const f of changedFiles) {
+        totalAdd += f.additions;
+        totalDel += f.deletions;
+      }
+      const label =
+        changedFiles.length === 1 ? '1 file changed' : `${changedFiles.length} files changed`;
+      timeline.push({
+        id: `${conversationId}-files-${turnLastStepIndex}`,
+        kind: 'files_changed',
+        role: 'assistant',
+        text: label,
+        images: [],
+        totalAdditions: totalAdd,
+        totalDeletions: totalDel,
+        changedFiles,
+      });
+    }
+
+    if (turnAssistantTexts.length > 0 || changedFiles.length > 0) {
+      const workedSecs =
+        turnStartMs > 0 && turnEndMs >= turnStartMs
+          ? Math.max(1, Math.round((turnEndMs - turnStartMs) / 1000))
+          : null;
+      timeline.push({
+        id: `${conversationId}-footer-${turnLastStepIndex}`,
+        kind: 'turn_footer',
+        role: 'assistant',
+        text: turnAssistantTexts.join('\n\n'),
+        images: [],
+        model: lastFormattedModel,
+        timestamp: turnEndMs > 0 ? new Date(turnEndMs).toISOString() : null,
+        workedSeconds: workedSecs,
+      });
+    }
+
+    turnChangedFilesMap = new Map();
+    turnAssistantTexts = [];
+  }
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const stepIdx = entry.step_index ?? i;
+    const entryTs = entry.created_at ? Date.parse(entry.created_at) : 0;
+    if (entryTs > turnEndMs) turnEndMs = entryTs;
+    turnLastStepIndex = stepIdx;
+
+    if (entry.type === 'USER_INPUT' && entry.source === 'USER_EXPLICIT') {
+      // Close previous turn if any
+      if (turnStartMs > 0) {
+        flushTurnEnd(false);
+      }
+
+      turnStartMs = entryTs || Date.now();
+      turnEndMs = turnStartMs;
+      liveFocus = null;
+      liveSteps = [];
+      latestThinking = null;
+      activeToolSummary = null;
+      pendingApproval = null;
+
+      const text = cleanUserInputText(entry.content || '');
+      const images = extractImagesFromEntry(entry, conversationId);
+      if (!text && images.length === 0) continue;
+
+      timeline.push({
+        id: `${conversationId}-step-${stepIdx}`,
+        kind: 'user',
+        role: 'user',
+        text,
+        images,
+        model: null,
+        toolNames: [],
+        timestamp: entry.created_at || null,
+      });
+      continue;
+    }
+
+    if (entry.type === 'PLANNER_RESPONSE' && entry.source === 'MODEL') {
+      if (entry.model) {
+        lastRawModel = entry.model;
+        lastFormattedModel = formatModelDisplayName(entry.model);
+      }
+
+      if (typeof entry.thinking === 'string' && entry.thinking.trim()) {
+        const cleanThink = entry.thinking.trim();
+        pendingThinkings.push(cleanThink);
+        latestThinking = cleanThink;
+      }
+
+      // 1. Visible assistant message content appears BEFORE this step's tool_calls execute
+      const rawText = typeof entry.content === 'string' ? entry.content.trim() : '';
+      const images = extractImagesFromEntry(entry, conversationId);
+      const cleanText = cleanAssistantMarkdownImages(rawText);
+
+      if ((cleanText || images.length > 0) && entry.status !== 'ERROR') {
+        flushActivityGroup(stepIdx);
+        if (cleanText) turnAssistantTexts.push(cleanText);
+        timeline.push({
+          id: `${conversationId}-step-${stepIdx}`,
+          kind: 'assistant',
+          role: 'assistant',
+          text: cleanText,
+          images,
+          model: lastFormattedModel,
+          rawModel: lastRawModel,
+          toolNames: [],
+          timestamp: entry.created_at || null,
+        });
+      }
+
+      // 2. Pair tool_calls positionally with subsequent GENERIC entries
+      const toolCalls = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
+      if (toolCalls.length > 0) {
+        const genericResults = [];
+        let scan = i + 1;
+        while (scan < entries.length && genericResults.length < toolCalls.length) {
+          const nextEntry = entries[scan];
+          if (nextEntry.type === 'PLANNER_RESPONSE' || nextEntry.type === 'USER_INPUT') {
+            break;
+          }
+          if (nextEntry.type === 'GENERIC') {
+            genericResults.push(nextEntry);
+          }
+          scan += 1;
+        }
+
+        for (let tIdx = 0; tIdx < toolCalls.length; tIdx++) {
+          const tc = toolCalls[tIdx];
+          if (!tc || !tc.name) continue;
+          const args = tc.args || {};
+          const gen = genericResults[tIdx] || null;
+          if (gen) {
+            const cMs = extractCompletedAtMs(gen.content, gen.created_at);
+            if (cMs > turnEndMs) turnEndMs = cMs;
+          }
+
+          if (tc.name === 'update_focus') {
+            const f = parseToolArg(args.focus);
+            if (f && typeof f === 'string') liveFocus = f;
+            continue;
+          }
+
+          if (tc.name === 'update_steps') {
+            const parsedSteps = parseToolArg(args.steps);
+            if (Array.isArray(parsedSteps)) {
+              liveSteps = parsedSteps
+                .filter((s) => s && s.title)
+                .map((s) => ({
+                  title: String(s.title),
+                  status: String(s.status || 'pending'),
+                }));
+            }
+            continue;
+          }
+
+          const isUnresolved = !gen;
+          const genCleanOutput = gen ? stripGenericTimestamps(gen.content) : null;
+
+          if (tc.name === 'read_file') {
+            const filePath = String(parseToolArg(args.Path) || '');
+            const baseName = path.basename(filePath) || filePath;
+            const sLine = parseToolArg(args.StartLine);
+            const eLine = parseToolArg(args.EndLine);
+            const rangeStr = sLine || eLine ? ` (L${sLine || 1}-${eLine || 'end'})` : '';
+            pendingActivityItems.push({
+              id: `${conversationId}-tc-${stepIdx}-${tIdx}`,
+              toolName: 'read_file',
+              icon: 'doc.text.magnifyingglass',
+              title: `Read ${baseName}${rangeStr}`,
+              subtitle: filePath,
+              fileKey: filePath.toLowerCase(),
+              command: null,
+              output: null,
+              additions: null,
+              deletions: null,
+              status: isUnresolved ? 'RUNNING' : gen.status || 'DONE',
+            });
+            if (isUnresolved) activeToolSummary = `Reading ${baseName}`;
+          } else if (tc.name === 'edit_file' || tc.name === 'write_file') {
+            const filePath = String(parseToolArg(args.Path) || '');
+            const baseName = path.basename(filePath) || filePath;
+            let addLines = 0;
+            let delLines = 0;
+
+            if (tc.name === 'edit_file') {
+              const targetStr = String(parseToolArg(args.Target) || '');
+              const replStr = String(parseToolArg(args.Replacement) || '');
+              const m =
+                genCleanOutput &&
+                genCleanOutput.match(/\(\+(\d+)\/-(\d+)\s*lines\)/i);
+              if (m) {
+                addLines = Number(m[1]) || 0;
+                delLines = Number(m[2]) || 0;
+              } else {
+                addLines = replStr ? replStr.split(/\r?\n/).length : 0;
+                delLines = targetStr ? targetStr.split(/\r?\n/).length : 0;
+              }
+
+              if (!isScratchOrInternalFile(filePath)) {
+                const key = process.platform === 'win32' ? filePath.toLowerCase() : filePath;
+                const existing = turnChangedFilesMap.get(key) || {
+                  id: filePath,
+                  path: filePath,
+                  fileName: baseName,
+                  additions: 0,
+                  deletions: 0,
+                  hunks: [],
+                };
+                existing.additions += addLines;
+                existing.deletions += delLines;
+                existing.hunks.push({
+                  removed: targetStr.slice(0, 3000),
+                  added: replStr.slice(0, 3000),
+                });
+                turnChangedFilesMap.set(key, existing);
+              }
+            } else {
+              const contentStr = String(parseToolArg(args.Content) || '');
+              addLines = contentStr ? contentStr.split(/\r?\n/).length : 0;
+              if (!isScratchOrInternalFile(filePath)) {
+                const key = process.platform === 'win32' ? filePath.toLowerCase() : filePath;
+                const existing = turnChangedFilesMap.get(key) || {
+                  id: filePath,
+                  path: filePath,
+                  fileName: baseName,
+                  additions: 0,
+                  deletions: 0,
+                  hunks: [],
+                };
+                existing.additions += addLines;
+                existing.hunks.push({
+                  removed: '',
+                  added: contentStr.slice(0, 3000),
+                });
+                turnChangedFilesMap.set(key, existing);
+              }
+            }
+
+            pendingActivityItems.push({
+              id: `${conversationId}-tc-${stepIdx}-${tIdx}`,
+              toolName: tc.name,
+              icon: 'pencil.line',
+              title: `${tc.name === 'write_file' ? 'Wrote' : 'Edited'} ${baseName}`,
+              subtitle: filePath,
+              fileKey: filePath.toLowerCase(),
+              command: null,
+              output: null,
+              additions: addLines,
+              deletions: delLines,
+              status: isUnresolved ? 'RUNNING' : gen.status || 'DONE',
+            });
+            if (isUnresolved) activeToolSummary = `Editing ${baseName}`;
+          } else if (tc.name === 'run_command') {
+            const cmdLine = String(parseToolArg(args.CommandLine) || '');
+            const summary = String(parseToolArg(args.toolSummary) || 'Run command');
+            const bypassRaw = parseToolArg(args.BypassSandbox);
+            const bypass = bypassRaw === true || bypassRaw === 'true';
+
+            pendingActivityItems.push({
+              id: `${conversationId}-tc-${stepIdx}-${tIdx}`,
+              toolName: 'run_command',
+              icon: 'terminal',
+              title: summary,
+              rawSummary: summary,
+              subtitle: bypass ? 'Unsandboxed command' : 'Sandboxed command',
+              command: cmdLine,
+              output: genCleanOutput ? genCleanOutput.slice(0, 2000) : null,
+              additions: null,
+              deletions: null,
+              status: isUnresolved ? (bypass ? 'WAITING_APPROVAL' : 'RUNNING') : gen.status || 'DONE',
+            });
+
+            if (isUnresolved && isConversationRunning) {
+              activeToolSummary = `Running: ${summary}`;
+              const waitedMs = entryTs > 0 ? Date.now() - entryTs : 0;
+              if (bypass || waitedMs > 4000) {
+                pendingApproval = {
+                  stepKey: `${conversationId}-${stepIdx}-${tIdx}`,
+                  toolName: 'run_command',
+                  summary,
+                  commandLine: cmdLine,
+                  bypassSandbox: bypass,
+                  waitingSince: entry.created_at || new Date().toISOString(),
+                };
+              }
+            }
+          } else {
+            const label = tc.name.replace(/_/g, ' ');
+            pendingActivityItems.push({
+              id: `${conversationId}-tc-${stepIdx}-${tIdx}`,
+              toolName: tc.name,
+              icon: 'gearshape.2',
+              title: label.charAt(0).toUpperCase() + label.slice(1),
+              subtitle: null,
+              command: null,
+              output: genCleanOutput ? genCleanOutput.slice(0, 800) : null,
+              additions: null,
+              deletions: null,
+              status: isUnresolved ? 'RUNNING' : gen.status || 'DONE',
+            });
+            if (isUnresolved) activeToolSummary = label;
+          }
+        }
+      }
+    }
+  }
+
+  if (turnStartMs > 0) {
+    flushTurnEnd(true);
+  }
+
+  const liveStatus = isConversationRunning
+    ? {
+        isRunning: true,
+        focus: liveFocus || activeToolSummary || 'Antigravity 正在思考与处理中...',
+        steps: liveSteps,
+        activeToolSummary,
+        latestThinking: latestThinking ? latestThinking.slice(0, 500) : null,
+        startedAt: turnStartMs > 0 ? new Date(turnStartMs).toISOString() : null,
+        pendingApproval,
+      }
+    : pendingApproval
+    ? {
+        isRunning: false,
+        focus: null,
+        steps: liveSteps,
+        activeToolSummary: null,
+        latestThinking: null,
+        startedAt: null,
+        pendingApproval: null,
+      }
+    : null;
+
+  return {
+    items: timeline,
+    lastModel: lastRawModel,
+    liveStatus,
+  };
+}
+
+// ============================================================================
+// Project Naming, Stitched Transcripts & Model Discovery
 // ============================================================================
 
 function inferProjectNameFromTranscript(conversationId) {
@@ -475,55 +1020,7 @@ function formatModelDisplayName(modelId) {
     .join(' ');
 }
 
-function parseSingleTranscript(conversationId) {
-  const transcriptPath = getTranscriptPath(conversationId);
-  if (!transcriptPath || !fs.existsSync(transcriptPath)) return [];
-
-  const raw = fs.readFileSync(transcriptPath, 'utf8');
-  const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
-  const messages = [];
-
-  for (const line of lines) {
-    try {
-      const entry = JSON.parse(line);
-      if (entry.type === 'USER_INPUT' && entry.source === 'USER_EXPLICIT') {
-        const text = cleanUserInputText(entry.content || '');
-        const images = extractImagesFromEntry(entry, conversationId);
-        if (!text && images.length === 0) continue;
-        messages.push({
-          id: `${conversationId}-step-${entry.step_index ?? messages.length}`,
-          role: 'user',
-          text,
-          images,
-          model: null,
-          toolNames: [],
-          timestamp: entry.created_at || null,
-        });
-      } else if (entry.type === 'PLANNER_RESPONSE' && entry.source === 'MODEL') {
-        const rawText = typeof entry.content === 'string' ? entry.content.trim() : '';
-        const images = extractImagesFromEntry(entry, conversationId);
-        const text = cleanAssistantMarkdownImages(rawText);
-        const toolNames = Array.isArray(entry.tool_calls)
-          ? entry.tool_calls.map((t) => t && t.name).filter(Boolean)
-          : [];
-        if (!text && images.length === 0) continue;
-        messages.push({
-          id: `${conversationId}-step-${entry.step_index ?? messages.length}`,
-          role: 'assistant',
-          text,
-          images,
-          model: entry.model ? formatModelDisplayName(entry.model) : null,
-          rawModel: entry.model || null,
-          toolNames,
-          timestamp: entry.created_at || null,
-        });
-      }
-    } catch (_) {}
-  }
-  return messages;
-}
-
-async function readStitchedTranscript(conversationId, limit = 120) {
+async function readStitchedTranscript(conversationId, limit = 400) {
   let targetConv = null;
   try {
     targetConv = await callConversationService('GetConversation', { conversationId });
@@ -535,8 +1032,7 @@ async function readStitchedTranscript(conversationId, limit = 120) {
       targetConv.annotations.conversationGroupId) ||
     conversationId;
 
-  let chainIds = [conversationId];
-  let lastRawModel = null;
+  let chainConvs = targetConv ? [targetConv] : [{ id: conversationId, state: {} }];
 
   try {
     const allRes = await callConversationService('ListConversations', {
@@ -553,23 +1049,33 @@ async function readStitchedTranscript(conversationId, limit = 120) {
         const tb = (b.metadata && b.metadata.createTime) || '';
         return ta.localeCompare(tb);
       });
-      chainIds = members.map((m) => m.id);
+      chainConvs = members;
     }
   } catch (_) {}
 
   const combined = [];
-  for (const cid of chainIds) {
-    const msgs = parseSingleTranscript(cid);
-    for (const m of msgs) {
-      if (m.rawModel) lastRawModel = m.rawModel;
-      combined.push(m);
+  let lastRawModel = null;
+  let latestLiveStatus = null;
+
+  for (let idx = 0; idx < chainConvs.length; idx++) {
+    const c = chainConvs[idx];
+    const isLast = idx === chainConvs.length - 1;
+    const isRunning = (c.state && c.state.runState) === 'RUN_STATE_RUNNING';
+    const parsed = parseSingleTranscriptDetailed(c.id, isRunning);
+    if (parsed.lastModel) lastRawModel = parsed.lastModel;
+    if (isLast || isRunning) {
+      if (parsed.liveStatus) latestLiveStatus = parsed.liveStatus;
+    }
+    for (const item of parsed.items) {
+      combined.push(item);
     }
   }
 
-  const maxItems = Math.max(1, Math.min(Number(limit) || 300, 1000));
+  const maxItems = Math.max(1, Math.min(Number(limit) || 400, 1500));
   return {
     messages: combined.slice(-maxItems),
     lastModel: lastRawModel,
+    liveStatus: latestLiveStatus,
   };
 }
 
@@ -692,7 +1198,7 @@ function resolveModelIdentifier(model, effort) {
 }
 
 // ============================================================================
-// Real-Time Push Notification Engine (SSE + Polling + Bark / ntfy / Webhook)
+// Real-Time Push Notification Engine (SSE + Polling + Approval Alerts + Bark/ntfy)
 // ============================================================================
 
 let eventSeq = 0;
@@ -717,7 +1223,6 @@ async function deliverExternalWebhook(evt, cfgOverride) {
     const parsed = new URL(rawUrl);
     const host = parsed.hostname.toLowerCase();
 
-    // 1. ntfy.sh (or self-hosted ntfy with /<topic> path)
     if (host === 'ntfy.sh' || parsed.pathname.startsWith('/ntfy/')) {
       const topic = parsed.pathname.replace(/^\/+|\/+$/g, '');
       if (topic && !topic.includes('/')) {
@@ -729,8 +1234,8 @@ async function deliverExternalWebhook(evt, cfgOverride) {
             topic,
             title: `${headerTitle} - ${subTitle}`,
             message: bodyText,
-            priority: 4,
-            tags: ['robot'],
+            priority: evt.type === 'approval_needed' ? 5 : 4,
+            tags: [evt.type === 'approval_needed' ? 'warning' : 'robot'],
           }),
         });
         if (!resp.ok) throw new Error(`ntfy HTTP ${resp.status}`);
@@ -738,7 +1243,6 @@ async function deliverExternalWebhook(evt, cfgOverride) {
       }
     }
 
-    // 2. ServerChan (sctapi.ftqq.com/<KEY>.send)
     if (host.includes('ftqq.com')) {
       const resp = await fetch(rawUrl, {
         method: 'POST',
@@ -752,14 +1256,12 @@ async function deliverExternalWebhook(evt, cfgOverride) {
       return { delivered: true, provider: 'serverchan' };
     }
 
-    // 3. Bark (api.day.app/<KEY> or self-hosted Bark) & Generic Webhooks
     const payload = {
       title: headerTitle,
       subtitle: subTitle,
       body: bodyText,
       group: 'Antigravity',
-      sound: 'minuet',
-      // Extra fields for Feishu / DingTalk / Slack / Discord / Custom Webhooks
+      sound: evt.type === 'approval_needed' ? 'alarm' : 'minuet',
       msg_type: 'text',
       content: `${headerTitle} [${subTitle}]\n${bodyText}`,
       text: `${headerTitle} [${subTitle}]\n${bodyText}`,
@@ -798,7 +1300,6 @@ function emitPushEvent({ type, conversationId, projectName, title, body }) {
     recentEvents.shift();
   }
 
-  // Broadcast immediately to connected iOS SSE clients
   const frame = `event: push\ndata: ${JSON.stringify(evt)}\n\n`;
   for (const clientRes of sseClients) {
     try {
@@ -808,12 +1309,12 @@ function emitPushEvent({ type, conversationId, projectName, title, body }) {
     }
   }
 
-  // Forward to optional external APNs relay (Bark / ntfy / Webhook)
   const cfg = loadPushConfig();
   if (cfg.enabled && cfg.webhookUrl) {
     if (
       (type === 'assistant_message' && cfg.notifyOnAssistantMessage) ||
       (type === 'task_completed' && cfg.notifyOnTaskComplete) ||
+      (type === 'approval_needed' && cfg.notifyOnApprovalNeeded) ||
       type === 'test'
     ) {
       deliverExternalWebhook(evt, cfg).catch(() => {});
@@ -846,31 +1347,47 @@ async function pollConversationsForPushEvents() {
         (c.state && c.state.summary) ||
         `对话 ${id.slice(0, 8)}`;
 
+      const isRunning = runState === 'RUN_STATE_RUNNING';
       const prev = convSnapshotMap.get(id);
 
       if (!watcherInitialized) {
-        const msgs = parseSingleTranscript(id);
-        const lastAssistant = [...msgs].reverse().find((m) => m.role === 'assistant');
+        const parsed = parseSingleTranscriptDetailed(id, isRunning);
+        const lastAssistant = [...parsed.items].reverse().find((m) => m.kind === 'assistant');
+        const approvalKey =
+          parsed.liveStatus && parsed.liveStatus.pendingApproval
+            ? parsed.liveStatus.pendingApproval.stepKey
+            : null;
         convSnapshotMap.set(id, {
           runState,
           updateTime,
           lastAssistantId: lastAssistant ? lastAssistant.id : null,
+          lastApprovalKey: approvalKey,
           lastNotifiedAt: 0,
         });
         continue;
       }
 
       if (!prev) {
-        const msgs = parseSingleTranscript(id);
-        const lastAssistant = [...msgs].reverse().find((m) => m.role === 'assistant');
+        const parsed = parseSingleTranscriptDetailed(id, isRunning);
+        const lastAssistant = [...parsed.items].reverse().find((m) => m.kind === 'assistant');
+        const approval = parsed.liveStatus && parsed.liveStatus.pendingApproval;
         const now = Date.now();
         convSnapshotMap.set(id, {
           runState,
           updateTime,
           lastAssistantId: lastAssistant ? lastAssistant.id : null,
+          lastApprovalKey: approval ? approval.stepKey : null,
           lastNotifiedAt: lastAssistant ? now : 0,
         });
-        if (lastAssistant) {
+        if (approval && approval.bypassSandbox) {
+          emitPushEvent({
+            type: 'approval_needed',
+            conversationId: id,
+            projectName,
+            title: `⚠️ 待授权命令 · ${title}`,
+            body: `${approval.summary}: ${approval.commandLine}`,
+          });
+        } else if (lastAssistant) {
           const preview =
             lastAssistant.text ||
             (lastAssistant.images && lastAssistant.images.length > 0
@@ -888,11 +1405,28 @@ async function pollConversationsForPushEvents() {
       }
 
       const stateChanged = prev.runState !== runState || prev.updateTime !== updateTime;
-      if (stateChanged || runState === 'RUN_STATE_RUNNING') {
-        const msgs = parseSingleTranscript(id);
-        const lastAssistant = [...msgs].reverse().find((m) => m.role === 'assistant');
+      if (stateChanged || isRunning) {
+        const parsed = parseSingleTranscriptDetailed(id, isRunning);
+        const lastAssistant = [...parsed.items].reverse().find((m) => m.kind === 'assistant');
+        const approval = parsed.liveStatus && parsed.liveStatus.pendingApproval;
         let firedMessageAlert = false;
 
+        // 1. Check for pending command approval (>2.5s waiting)
+        if (approval && approval.stepKey !== prev.lastApprovalKey) {
+          const waitedMs = Date.now() - (Date.parse(approval.waitingSince) || 0);
+          if (approval.bypassSandbox && waitedMs >= 2500) {
+            prev.lastApprovalKey = approval.stepKey;
+            emitPushEvent({
+              type: 'approval_needed',
+              conversationId: id,
+              projectName,
+              title: `⚠️ 等待电脑授权 · ${title}`,
+              body: `请求执行命令 [${approval.summary}]: ${approval.commandLine}`,
+            });
+          }
+        }
+
+        // 2. Check for new assistant reply
         if (lastAssistant && lastAssistant.id !== prev.lastAssistantId) {
           prev.lastAssistantId = lastAssistant.id;
           prev.lastNotifiedAt = Date.now();
@@ -912,6 +1446,7 @@ async function pollConversationsForPushEvents() {
           });
         }
 
+        // 3. Check for task completion
         if (
           prev.runState === 'RUN_STATE_RUNNING' &&
           runState === 'RUN_STATE_IDLE' &&
@@ -937,16 +1472,14 @@ async function pollConversationsForPushEvents() {
       watcherInitialized = true;
     }
   } catch (_) {
-    // Ignore transient polling errors
   } finally {
     watcherBusy = false;
   }
 }
 
-setInterval(pollConversationsForPushEvents, 3000);
+setInterval(pollConversationsForPushEvents, 2500);
 setTimeout(pollConversationsForPushEvents, 800);
 
-// Keep SSE connections alive across Wi-Fi / Tailscale NAT gateways
 setInterval(() => {
   for (const clientRes of sseClients) {
     try {
@@ -1085,7 +1618,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       service: 'antigravity-remote-bridge',
-      version: '2.1.0',
+      version: '2.2.0',
       hostname: os.hostname(),
       platform: os.platform(),
       lsConfigured: Boolean(LS_ADDRESS && CSRF_TOKEN),
@@ -1093,7 +1626,6 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  // GET /api/media?p=<base64url>&sig=<hmac> (HMAC-verified read-only image streaming)
   if (req.method === 'GET' && pathname === '/api/media') {
     const encodedPath = parsedUrl.searchParams.get('p') || '';
     const providedSig = parsedUrl.searchParams.get('sig') || '';
@@ -1144,7 +1676,6 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
-    // GET /api/events (Real-time Server-Sent Events stream for instant mobile notifications)
     if (req.method === 'GET' && pathname === '/api/events') {
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
@@ -1160,7 +1691,6 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // GET /api/notifications?afterSeq=0 (Catch-up notification polling)
     if (req.method === 'GET' && pathname === '/api/notifications') {
       const afterSeqParam = parsedUrl.searchParams.get('afterSeq');
       const afterSeq = afterSeqParam !== null ? Number(afterSeqParam) : eventSeq;
@@ -1171,7 +1701,6 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // GET & POST /api/push-config (Configure optional Bark / ntfy / Webhook relay)
     if (pathname === '/api/push-config') {
       if (req.method === 'GET') {
         return sendJson(res, 200, loadPushConfig());
@@ -1183,10 +1712,10 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // POST /api/push-test (Send test notification to both SSE & external webhook)
     if (req.method === 'POST' && pathname === '/api/push-test') {
       const body = await readBody(req);
-      const cfg = body && typeof body.webhookUrl === 'string' ? savePushConfig(body) : loadPushConfig();
+      const cfg =
+        body && typeof body.webhookUrl === 'string' ? savePushConfig(body) : loadPushConfig();
       const testEvt = {
         id: `evt-test-${Date.now()}`,
         seq: eventSeq + 1,
@@ -1194,11 +1723,10 @@ const server = http.createServer(async (req, res) => {
         conversationId: '',
         projectName: '测试通知',
         title: 'Antigravity 远程推送已连通 🎉',
-        body: '当电脑端 Antigravity 回复消息或完成任务时，手机将实时收到通知。',
+        body: '当电脑端 Antigravity 回复消息、请求命令授权或完成任务时，手机将实时收到通知。',
         timestamp: new Date().toISOString(),
       };
 
-      // Emit to connected iOS app via SSE / poll
       emitPushEvent({
         type: 'test',
         conversationId: '',
@@ -1207,7 +1735,6 @@ const server = http.createServer(async (req, res) => {
         body: testEvt.body,
       });
 
-      // Also test external webhook directly so we can report accurate delivery status
       let externalResult = { delivered: false };
       if (cfg.webhookUrl) {
         externalResult = await deliverExternalWebhook(testEvt, { ...cfg, enabled: true });
@@ -1222,7 +1749,6 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // GET /api/models
     if (req.method === 'GET' && pathname === '/api/models') {
       return sendJson(res, 200, {
         models: discoverModels(),
@@ -1234,7 +1760,6 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // GET /api/projects
     if (req.method === 'GET' && pathname === '/api/projects') {
       const data = await callConversationService('ListConversations', {
         pageSize: 100,
@@ -1275,13 +1800,11 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { projects });
     }
 
-    // GET /api/usage
     if (req.method === 'GET' && pathname === '/api/usage') {
       const stats = await computeUsageStats();
       return sendJson(res, 200, stats);
     }
 
-    // GET /api/conversations
     if (req.method === 'GET' && pathname === '/api/conversations') {
       const pageSize = Math.min(Number(parsedUrl.searchParams.get('pageSize') || 80), 100);
       const includeArchived = parsedUrl.searchParams.get('includeArchived') === 'true';
@@ -1296,9 +1819,28 @@ const server = http.createServer(async (req, res) => {
 
       const enriched = convs.map((c) => {
         const pid = (c.metadata && c.metadata.projectId) || '';
+        const isRunning = (c.state && c.state.runState) === 'RUN_STATE_RUNNING';
+        let activeFocus = null;
+        let hasPendingApproval = false;
+        let pendingApprovalSummary = null;
+
+        if (isRunning) {
+          const detail = parseSingleTranscriptDetailed(c.id, true);
+          if (detail.liveStatus) {
+            activeFocus = detail.liveStatus.focus || null;
+            if (detail.liveStatus.pendingApproval) {
+              hasPendingApproval = Boolean(detail.liveStatus.pendingApproval.bypassSandbox);
+              pendingApprovalSummary = detail.liveStatus.pendingApproval.summary || null;
+            }
+          }
+        }
+
         return {
           ...c,
           projectName: pid ? projectNames[pid] || `项目 ${pid.slice(0, 6)}` : '未分组',
+          activeFocus,
+          hasPendingApproval,
+          pendingApprovalSummary,
         };
       });
 
@@ -1308,7 +1850,6 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // POST /api/conversations (Create brand new conversation)
     if (req.method === 'POST' && pathname === '/api/conversations') {
       const body = await readBody(req);
       const payload = {};
@@ -1334,6 +1875,7 @@ const server = http.createServer(async (req, res) => {
           runState: (conv.state && conv.state.runState) || 'RUN_STATE_RUNNING',
           updateTime: (conv.state && conv.state.updateTime) || '',
           lastAssistantId: null,
+          lastApprovalKey: null,
           lastNotifiedAt: 0,
         });
       }
@@ -1347,23 +1889,22 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // Routes matching /api/conversations/:id(/transcript | /messages)
     const convMatch = pathname.match(/^\/api\/conversations\/([^/]+)(\/transcript|\/messages)?$/);
     if (convMatch) {
       const convId = decodeURIComponent(convMatch[1]);
       const subRoute = convMatch[2] || '';
 
       if (subRoute === '/transcript' && req.method === 'GET') {
-        const limit = parsedUrl.searchParams.get('limit') || '120';
+        const limit = parsedUrl.searchParams.get('limit') || '400';
         const result = await readStitchedTranscript(convId, limit);
         return sendJson(res, 200, {
           conversationId: convId,
           messages: result.messages,
           lastModel: result.lastModel,
+          liveStatus: result.liveStatus,
         });
       }
 
-      // POST /api/conversations/:id/messages -> Option 2: Stitch context via conversationGroupId & auto-archive idle predecessor
       if (subRoute === '/messages' && req.method === 'POST') {
         const body = await readBody(req);
         const userPrompt = String(body.prompt || '').trim();
@@ -1386,19 +1927,22 @@ const server = http.createServer(async (req, res) => {
           (prevConv.metadata && prevConv.metadata.projectId) ||
           DEFAULT_PROJECT_ID;
 
-        const stitched = await readStitchedTranscript(convId, 600);
-        const allTurns = stitched.messages;
+        const stitched = await readStitchedTranscript(convId, 800);
+        const dialogueTurns = stitched.messages.filter(
+          (m) => m.kind === 'user' || m.kind === 'assistant'
+        );
         let fullPrompt = userPrompt;
-        if (allTurns.length > 0) {
+        if (dialogueTurns.length > 0) {
           let round = 0;
-          const historyLines = allTurns.map((m) => {
+          const historyLines = dialogueTurns.map((m) => {
             const imgNote =
               m.images && m.images.length > 0 ? ` [附图×${m.images.length}]` : '';
             if (m.role === 'user') {
               round += 1;
               return `🧑 第 ${round} 轮 · 我${imgNote}：\n${m.text}`;
             }
-            const snippet = m.text.length > 4000 ? m.text.slice(0, 4000) + '\n...(长文截断)' : m.text;
+            const snippet =
+              m.text.length > 4000 ? m.text.slice(0, 4000) + '\n...(长文截断)' : m.text;
             return `🤖 Antigravity${imgNote}：\n${snippet}`;
           });
           let joinedHistory = historyLines.join('\n\n────────────────────────\n\n');
@@ -1428,6 +1972,7 @@ const server = http.createServer(async (req, res) => {
             runState: (newConv.state && newConv.state.runState) || 'RUN_STATE_RUNNING',
             updateTime: (newConv.state && newConv.state.updateTime) || '',
             lastAssistantId: null,
+            lastApprovalKey: null,
             lastNotifiedAt: 0,
           });
         }
@@ -1449,7 +1994,6 @@ const server = http.createServer(async (req, res) => {
           });
         } catch (_) {}
 
-        // Option 2: Auto-archive predecessor snapshot if idle so both Desktop and Mobile sidebars keep a single clean thread
         const prevRunState = prevConv.state && prevConv.state.runState;
         if (prevRunState !== 'RUN_STATE_RUNNING') {
           try {
@@ -1527,7 +2071,7 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, HOST, () => {
   console.log('');
   console.log('=======================================================');
-  console.log('  Antigravity Remote Bridge Server v2.1 is running');
+  console.log('  Antigravity Remote Bridge Server v2.2 is running');
   console.log('=======================================================');
   console.log(`  Port:         ${PORT}`);
   console.log(`  LS Connected: ${LS_ADDRESS && CSRF_TOKEN ? 'YES (' + LS_ADDRESS + ')' : 'NO'}`);
