@@ -8,6 +8,9 @@ on:
       - '.github/workflows/build-ios.yml'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-ipa:
     runs-on: macos-latest
@@ -43,8 +46,21 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/AntigravityRemote.app Payload/
           zip -r AntigravityRemote.ipa Payload
 
-      - name: Upload AntigravityRemote.ipa
+      - name: Upload AntigravityRemote.ipa Artifact
         uses: actions/upload-artifact@v4
         with:
           name: AntigravityRemote-iOS17-IPA
           path: ios/AntigravityRemote.ipa
+
+      - name: Publish to GitHub Releases
+        working-directory: ios
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest AntigravityRemote.ipa --clobber
+          else
+            gh release create latest AntigravityRemote.ipa \
+              --title "Antigravity Remote Latest (iOS 17+ Unsigned IPA)" \
+              --notes "Unsigned iOS 17+ IPA built automatically by GitHub Actions. Install via Sideloadly or AltStore."
+          fi

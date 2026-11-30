@@ -127,9 +127,8 @@ final class AntigravityAPIClient {
 
     func refreshWorkspaceMetadata() async {
         guard isConfigured else { return }
-        async let p: Void = fetchProjects()
-        async let m: Void = fetchModels()
-        _ = await (p, m)
+        await fetchProjects()
+        await fetchModels()
     }
 
     func fetchProjects() async {
@@ -173,15 +172,10 @@ final class AntigravityAPIClient {
         defer { isLoading = false }
 
         do {
-            async let convTask = perform(
-                try makeRequest(path: "/api/conversations?pageSize=80&includeArchived=\(includeArchived)"),
-                as: ListConversationsResponse.self
-            )
-            async let projTask: Void = fetchProjects()
-            async let modTask: Void = fetchModels()
-
-            let res = try await convTask
-            _ = await (projTask, modTask)
+            let req = try makeRequest(path: "/api/conversations?pageSize=80&includeArchived=\(includeArchived)")
+            let res = try await perform(req, as: ListConversationsResponse.self)
+            await fetchProjects()
+            await fetchModels()
 
             let items = res.conversations ?? []
             self.conversations = items.sorted { lhs, rhs in

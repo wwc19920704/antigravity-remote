@@ -163,7 +163,7 @@ struct ConversationListView: View {
                                         } label: {
                                             HStack(spacing: 6) {
                                                 Image(systemName: collapsedProjects.contains(group.id) ? "folder" : "folder.fill")
-                                                    .foregroundStyle(.accent)
+                                                    .foregroundStyle(Color.accentColor)
                                                 Text(group.name)
                                                     .font(.subheadline.weight(.semibold))
                                                     .foregroundStyle(.primary)
@@ -190,7 +190,7 @@ struct ConversationListView: View {
                                                     .padding(4)
                                             }
                                             .buttonStyle(.plain)
-                                            .foregroundStyle(.accent)
+                                            .foregroundStyle(Color.accentColor)
                                         }
                                     }
                                 }

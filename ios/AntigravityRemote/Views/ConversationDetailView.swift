@@ -35,7 +35,7 @@ struct ConversationDetailView: View {
                     HStack {
                         Label(currentProjectName, systemImage: "folder.fill")
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.accent)
+                            .foregroundStyle(Color.accentColor)
                         Spacer()
                         RunStateBadge(state: conversation.runStateEnum)
                     }
@@ -344,7 +344,7 @@ private struct ConversationComposerBar: View {
                                     .font(.system(size: 9))
                             }
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(.accent)
+                            .foregroundStyle(Color.accentColor)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
                             .background(Color.accentColor.opacity(0.14), in: Capsule())
