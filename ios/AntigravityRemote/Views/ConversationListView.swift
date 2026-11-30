@@ -6,6 +6,10 @@ struct ConversationListView: View {
     @State private var searchText = ""
     @State private var includeArchived = false
     @State private var showingNewSheet = false
+    @State private var quickPrompt = ""
+    @State private var quickModel: ModelTier = .flash
+    @State private var isSendingQuick = false
+    @State private var navigationPath = NavigationPath()
     @State private var errorMessage: String?
 
     private var filteredConversations: [Conversation] {
@@ -19,7 +23,7 @@ struct ConversationListView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navigationPath) {
             Group {
                 if !api.isConfigured {
                     ContentUnavailableView(
@@ -33,7 +37,7 @@ struct ConversationListView: View {
                     ContentUnavailableView(
                         "暂无对话",
                         systemImage: "tray",
-                        description: Text("点击右上角 + 号，即可在手机上远程启动一个新的 Antigravity 任务。")
+                        description: Text("在下方输入框直接输入指令发送，或点击右上角 + 号新建远程任务。")
                     )
                 } else {
                     List {
@@ -86,6 +90,18 @@ struct ConversationListView: View {
                     }
                 }
             }
+            .safeAreaInset(edge: .bottom) {
+                if api.isConfigured {
+                    QuickCommandBar(
+                        text: $quickPrompt,
+                        model: $quickModel,
+                        isSending: isSendingQuick,
+                        placeholder: "输入指令远程发给 Antigravity..."
+                    ) {
+                        Task { await sendQuickCommand() }
+                    }
+                }
+            }
             .navigationTitle("Antigravity")
             .navigationDestination(for: Conversation.self) { conv in
                 ConversationDetailView(conversation: conv)
@@ -129,6 +145,26 @@ struct ConversationListView: View {
         }
     }
 
+    private func sendQuickCommand() async {
+        let prompt = quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return }
+        isSendingQuick = true
+        defer { isSendingQuick = false }
+
+        do {
+            let created = try await api.createConversation(
+                title: nil,
+                model: quickModel,
+                tags: ["ios-remote"],
+                prompt: prompt
+            )
+            quickPrompt = ""
+            navigationPath.append(created)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     private func togglePin(_ conv: Conversation) async {
         do {
             _ = try await api.updateConversation(id: conv.id, payload: UpdateConversationPayload(pinned: !conv.isPinned))
@@ -160,6 +196,65 @@ struct ConversationListView: View {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+}
+
+struct QuickCommandBar: View {
+    @Binding var text: String
+    @Binding var model: ModelTier
+    let isSending: Bool
+    let placeholder: String
+    let onSend: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Menu {
+                ForEach(ModelTier.allCases) { tier in
+                    Button {
+                        model = tier
+                    } label: {
+                        HStack {
+                            Text(tier.displayName)
+                            if tier == model {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Text(model == .pro ? "Pro" : (model == .flashLite ? "Lite" : "Flash"))
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(.thinMaterial, in: Capsule())
+            }
+
+            TextField(placeholder, text: $text, axis: .vertical)
+                .lineLimit(1...4)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .submitLabel(.send)
+                .onSubmit {
+                    if !isSending && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        onSend()
+                    }
+                }
+
+            Button(action: onSend) {
+                if isSending {
+                    ProgressView()
+                        .frame(width: 32, height: 32)
+                } else {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 30))
+                }
+            }
+            .disabled(isSending || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
     }
 }
 

@@ -8,6 +8,9 @@ struct ConversationDetailView: View {
     @State private var isLoadingTranscript = false
     @State private var showingRenameAlert = false
     @State private var newTitle = ""
+    @State private var followUpPrompt = ""
+    @State private var followUpModel: ModelTier = .flash
+    @State private var isSendingFollowUp = false
     @State private var errorMessage: String?
 
     var body: some View {
@@ -58,6 +61,16 @@ struct ConversationDetailView: View {
             .listStyle(.insetGrouped)
             .refreshable {
                 await refreshAll()
+            }
+            .safeAreaInset(edge: .bottom) {
+                QuickCommandBar(
+                    text: $followUpPrompt,
+                    model: $followUpModel,
+                    isSending: isSendingFollowUp,
+                    placeholder: "发送新指令（将创建关联任务）..."
+                ) {
+                    Task { await sendFollowUp() }
+                }
             }
             .onChange(of: messages.count) {
                 if let lastId = messages.last?.id {
@@ -118,7 +131,6 @@ struct ConversationDetailView: View {
         }
         .task {
             await refreshAll()
-            // Auto-poll while conversation is running
             while !Task.isCancelled {
                 let interval = max(2.0, api.autoRefreshSeconds)
                 try? await Task.sleep(for: .seconds(interval))
@@ -126,6 +138,28 @@ struct ConversationDetailView: View {
                     await refreshAll()
                 }
             }
+        }
+    }
+
+    private func sendFollowUp() async {
+        let prompt = followUpPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return }
+        isSendingFollowUp = true
+        defer { isSendingFollowUp = false }
+
+        let contextPrompt = "继续任务「\(conversation.displayTitle)」(参考对话 \(conversation.id))：\n\(prompt)"
+        do {
+            let created = try await api.createConversation(
+                title: nil,
+                model: followUpModel,
+                tags: ["ios-remote"],
+                prompt: contextPrompt
+            )
+            followUpPrompt = ""
+            self.conversation = created
+            await refreshAll()
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 
