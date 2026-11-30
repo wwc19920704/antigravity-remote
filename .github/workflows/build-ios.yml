@@ -12,15 +12,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode
-        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+      - name: Install XcodeGen and generate Xcode project
+        working-directory: ios
+        run: |
+          brew install xcodegen
+          rm -rf AntigravityRemote.xcodeproj
+          xcodegen generate
 
       - name: Build unsigned iOS app
         working-directory: ios
         run: |
           xcodebuild \
             -project AntigravityRemote.xcodeproj \
-            -target AntigravityRemote \
+            -scheme AntigravityRemote \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
